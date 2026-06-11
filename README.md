@@ -1,7 +1,7 @@
-# ChunkCache Runtime
+# Sail Runtime
 
-ChunkCache Runtime is a source snapshot of a vLLM-based serving runtime with
-ChunkCache scheduling changes and LMCache integration code.
+Sail Runtime is a source snapshot of a vLLM-based serving runtime with
+Sail scheduling changes and LMCache integration code.
 
 ## What Is Included
 
