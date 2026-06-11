@@ -1,0 +1,7 @@
+ChunkCache Runtime Source
+
+This source snapshot contains code derived from the vLLM and LMCache projects.
+The copied source files retain their Apache-2.0 SPDX headers where present.
+
+The snapshot intentionally excludes local experiment artifacts, generated paper
+outputs, Python cache files, and compiled native extension binaries.

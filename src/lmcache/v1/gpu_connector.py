@@ -1,0 +1,2834 @@
+# SPDX-License-Identifier: Apache-2.0
+# Standard
+from typing import List, Optional, Tuple, Union
+import abc
+import os
+import time
+
+# Third Party
+import torch
+
+# First Party
+from lmcache.integration.vllm.utils import ENGINE_NAME
+from lmcache.logging import init_logger
+from lmcache.utils import _lmcache_nvtx_annotate
+from lmcache.v1.compute.blend.utils import LMCBlenderBuilder
+from lmcache.v1.memory_management import GPUMemoryAllocator  # noqa: E501
+from lmcache.v1.memory_management import MemoryFormat, MemoryObj
+import lmcache.c_ops as lmc_ops
+
+logger = init_logger(__name__)
+
+PROFILE_PIPLINE = False
+
+
+class GPUConnectorInterface(metaclass=abc.ABCMeta):
+    @abc.abstractmethod
+    def to_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
+        # FIXME (Yihua): We shouldn't put start and end here since
+        # it's not the responsibility of the GPUConnector to know
+        # the token-sequence-related information.
+        """Store the data in the memory object into a GPU buffer.
+        Sub-classes should define the format of the kwargs.
+
+        :param MemoryObj memory_obj: The memory object to be copied into GPU.
+        :param int start: The starting index of the data in the corresponding
+            token sequence.
+        :param int end: The ending index of the data in the corresponding
+            token sequence.
+        """
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def from_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
+        # FIXME (Yihua): We shouldn't put start and end here since
+        # it's not the responsibility of the GPUConnector to know
+        # the token-sequence-related information.
+        """Load the data from a GPU buffer into the memory object.
+        Sub-classes should define the format of the kwargs.
+
+        :param MemoryObj memory_obj: The memory object to store the data from
+            GPU.
+        :param int start: The starting index of the data in the corresponding
+            token sequence.
+        :param int end: The ending index of the data in the corresponding
+            token sequence.
+        """
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def batched_from_gpu(
+        self,
+        memory_objs: Union[List[List[MemoryObj]], List[MemoryObj]],
+        starts: List[int],
+        ends: List[int],
+        **kwargs,
+    ):
+        """
+        Batched load the data from a GPU memory into the memory objects.
+        Sub-classes should define the format of the kwargs.
+
+        :param Union[List[List[MemoryObj]], List[MemoryObj]] memory_obj:
+            The memory objects to store the data from GPU.
+        :param List[int] starts: The starting indices of the data in the corresponding
+            token sequence.
+        :param List[int] ends: The ending indices of the data in the corresponding
+            token sequence.
+        """
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def batched_to_gpu(
+        self,
+        memory_objs: Union[List[List[MemoryObj]], List[MemoryObj]],
+        starts: List[int],
+        ends: List[int],
+        **kwargs,
+    ):
+        """
+        Batched store the data from the memory objects to GPU kv cache.
+        Sub-classes should define the format of the kwargs.
+
+        :param Union[List[List[MemoryObj]], List[MemoryObj]] memory_obj:
+            The memory objects to store the data to GPU.
+        :param List[int] starts: The starting indices of the data in the corresponding
+            token sequence.
+        :param List[int] ends: The ending indices of the data in the corresponding
+            token sequence.
+        """
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def get_shape(self, num_tokens: int) -> torch.Size:
+        """Get the shape of the data given the number of tokens."""
+        raise NotImplementedError
+
+    def initialize_kvcaches_ptr(self, **kwargs):
+        """Initialize the kvcaches pointers if not already initialized."""
+        if "kvcaches" in kwargs:
+            self.kvcaches = kwargs["kvcaches"]
+
+
+class VLLMPagedMemGPUConnectorV2(GPUConnectorInterface):
+    """
+    The GPU KV cache should be a nested tuple of K and V tensors.
+    More specifically, we have:
+    - GPUTensor = Tuple[KVLayer, ...]
+    - KVLayer = Tuple[Tensor, Tensor]
+    - Tensor: [num_blocks, block_size, num_heads, head_size]
+
+    It will produce / consume memory object with KV_2LTD format
+    """
+
+    def __init__(
+        self,
+        hidden_dim_size: int,
+        num_layers: int,
+        use_gpu: bool = False,
+        **kwargs,
+    ):
+        """
+        If use_gpu is true, it will create a gpu intermediate buffer. In this
+        case, it requires the following kwargs:
+        - chunk_size: The MAX size of the chunk to be copied to GPU.
+        - dtype: The data type of the intermediate buffer.
+        """
+        self.hidden_dim_size = hidden_dim_size
+        self.num_layers = num_layers
+        self.kv_cache_pointers = torch.empty(
+            num_layers, dtype=torch.int64, device="cpu"
+        )
+        # Not sure we need a dict here. Maybe a single GPU connector always
+        # works with a single device?
+        self.kv_cache_pointers_on_gpu: dict[int, torch.Tensor] = {}
+        self.page_buffer_size = 0
+
+        self.kvcaches: Optional[List[torch.Tensor]] = None
+
+        self.gpu_buffer: Optional[torch.Tensor] = None
+        self.use_mla = "use_mla" in kwargs and kwargs["use_mla"]
+        if use_gpu:
+            assert "chunk_size" in kwargs, (
+                "chunk_size should be provided to create a GPU buffer."
+            )
+            assert "dtype" in kwargs, "dtype should be provided to create a GPU buffer."
+            assert "device" in kwargs, (
+                "device should be provided to create a GPU buffer."
+            )
+            shape = self.get_shape(kwargs["chunk_size"])
+            self.gpu_buffer = torch.empty(
+                shape, dtype=kwargs["dtype"], device=kwargs["device"]
+            )
+
+        self.store_stream = torch.cuda.Stream()
+        self.load_stream = torch.cuda.Stream()
+
+    def _initialize_pointers(self, kv_caches: List[torch.Tensor]) -> torch.Tensor:
+        self.device = kv_caches[0].device
+        assert self.device.type == "cuda", "The device should be CUDA."
+        idx = self.device.index
+        if idx in self.kv_cache_pointers_on_gpu:
+            return self.kv_cache_pointers_on_gpu[idx]
+        self.kv_cache_pointers.numpy()[:] = [t.data_ptr() for t in kv_caches]
+        self.kv_cache_pointers_on_gpu[idx] = torch.empty(
+            self.num_layers, dtype=torch.int64, device=self.device
+        )
+        self.kv_cache_pointers_on_gpu[idx].copy_(self.kv_cache_pointers)
+        if self.use_mla:
+            # kv_caches[0].shape: [num_pages, page_size, head_size]
+            assert kv_caches[0].dim() == 3
+            self.page_buffer_size = kv_caches[0].shape[0] * kv_caches[0].shape[1]
+        else:
+            # kv_caches[0].shape: [2, num_pages, page_size, num_heads, head_size]
+            assert kv_caches[0].dim() == 5
+            self.page_buffer_size = kv_caches[0].shape[1] * kv_caches[0].shape[2]
+
+        return self.kv_cache_pointers_on_gpu[idx]
+
+    @_lmcache_nvtx_annotate
+    def to_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
+        """Expect a kwarg 'kvcaches' which is a nested tuple of K and V tensors.
+        The kvcaches should correspond to the "WHOLE token sequence".
+
+        Note:
+          1. This function expects the 'slot_mapping' is a "full slot mapping"
+             where it's length is the same as the whole token sequence.
+          2. In the case that there is prefix caching, slot_mapping will starts
+             with -1s until the end of the matched prefix. The start and end
+             should NEVER overlap with the prefix caching (which means the
+             underlying CUDA kernel will never see -1 in slot_mapping)
+
+
+        :raises ValueError: If 'kvcaches' is not provided in kwargs.
+        :raises AssertionError: If the memory object does not have a tensor.
+        :raises ValueError: If 'slot_mapping' is not provided in kwargs.
+        """
+        assert memory_obj.tensor is not None
+
+        self.initialize_kvcaches_ptr(**kwargs)
+
+        assert self.kvcaches is not None, (
+            "kvcaches should be provided in kwargs or initialized beforehand."
+        )
+
+        if self.use_mla:
+            if memory_obj.metadata.fmt != MemoryFormat.KV_MLA_FMT:
+                raise ValueError(
+                    "The memory object should be in KV_MLA_FMT format in"
+                    " order to be processed by VLLMPagedMemGPUConnector"
+                )
+        else:
+            if memory_obj.metadata.fmt != MemoryFormat.KV_2LTD:
+                raise ValueError(
+                    "The memory object should be in KV_2LTD format in"
+                    " order to be processed by VLLMPagedMemGPUConnector"
+                )
+
+        if "slot_mapping" not in kwargs:
+            raise ValueError("'slot_mapping' should be provided in kwargs.")
+
+        slot_mapping: torch.Tensor = kwargs["slot_mapping"]
+
+        kv_cache_pointers = self._initialize_pointers(self.kvcaches)
+
+        lmc_ops.multi_layer_kv_transfer(
+            memory_obj.tensor,
+            kv_cache_pointers,
+            slot_mapping[start:end],
+            self.device,
+            self.page_buffer_size,
+            False,
+            self.use_mla,
+        )
+
+    @_lmcache_nvtx_annotate
+    def from_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
+        """Expect a kwarg 'kvcaches' which is a nested tuple of K and V tensors.
+        The kvcaches should correspond to the "WHOLE token sequence".
+
+        Will set the memory_obj.metadata.fmt to MemoryFormat.KV_2LTD.
+
+        Note:
+          1. This function expects the 'slot_mapping' is a "full slot mapping"
+             where it's length is the same as the whole token sequence.
+          2. In the case that there is prefix caching, slot_mapping will starts
+             with -1s until the end of the matched prefix. The start and end
+             should NEVER overlap with the prefix caching (which means the
+             underlying CUDA kernel will never see -1 in slot_mapping)
+
+        :raises ValueError: If 'kvcaches' is not provided in kwargs,
+        :raises AssertionError: If the memory object does not have a tensor.
+        :raises ValueError: If 'slot_mapping' is not provided in kwargs.
+        """
+        assert memory_obj.tensor is not None
+
+        self.initialize_kvcaches_ptr(**kwargs)
+        assert self.kvcaches is not None, (
+            "kvcaches should be provided in kwargs or initialized beforehand."
+        )
+
+        if "slot_mapping" not in kwargs:
+            raise ValueError("'slot_mapping' should be provided in kwargs.")
+
+        slot_mapping: torch.Tensor = kwargs["slot_mapping"]
+
+        kv_cache_pointers = self._initialize_pointers(self.kvcaches)
+
+        with torch.cuda.stream(self.store_stream):
+            if self.gpu_buffer is None or end - start != self.gpu_buffer.shape[2]:
+                lmc_ops.multi_layer_kv_transfer(
+                    memory_obj.tensor,
+                    kv_cache_pointers,
+                    slot_mapping[start:end],
+                    self.kvcaches[0].device,
+                    self.page_buffer_size,
+                    True,
+                    self.use_mla,
+                )
+            else:
+                # kvcaches -> gpu_buffer -> memobj
+                assert self.gpu_buffer.device == self.kvcaches[0].device
+                tmp_gpu_buffer = self.gpu_buffer[:, :, : end - start, :]
+                lmc_ops.multi_layer_kv_transfer(
+                    tmp_gpu_buffer,
+                    kv_cache_pointers,
+                    slot_mapping[start:end],
+                    self.kvcaches[0].device,
+                    self.page_buffer_size,
+                    True,
+                    self.use_mla,
+                )
+                memory_obj.tensor.copy_(tmp_gpu_buffer, non_blocking=True)
+
+        if not memory_obj.tensor.is_cuda:
+            # Force a synchronize if the target buffer is NOT CUDA device
+            # NOTE: for better performance, we may not want to sync for every
+            # memory object
+            self.store_stream.synchronize()
+
+        if self.use_mla:
+            memory_obj.metadata.fmt = MemoryFormat.KV_MLA_FMT
+
+    # TODO(Jiayi): need to optimize to enable real batching
+    def batched_to_gpu(self, memory_objs, starts, ends, **kwargs):
+        with torch.cuda.stream(self.load_stream):
+            for memory_obj, start, end in zip(memory_objs, starts, ends, strict=False):
+                self.to_gpu(memory_obj, start, end, **kwargs)
+        self.load_stream.synchronize()
+
+    # TODO(Jiayi): need to optimize to enable real batching
+    def batched_from_gpu(self, memory_objs, starts, ends, **kwargs):
+        for memory_obj, start, end in zip(memory_objs, starts, ends, strict=False):
+            self.from_gpu(memory_obj, start, end, **kwargs)
+
+    def get_shape(self, num_tokens: int) -> torch.Size:
+        kv_size = 1 if self.use_mla else 2
+        return torch.Size([kv_size, self.num_layers, num_tokens, self.hidden_dim_size])
+
+
+class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
+    def __init__(
+        self,
+        hidden_dim_size: int,
+        num_layers: int,
+        use_gpu: bool = False,
+        use_double_buffer: bool = True,
+        **kwargs,
+    ):
+        self.hidden_dim_size = hidden_dim_size
+        self.num_layers = num_layers
+
+        self.kvcaches: Optional[List[torch.Tensor]] = None
+
+        # TODO(Jiayi): remove this hardcode
+        self.cache_positions = True
+
+        self.fused_rotary_emb = None
+
+        assert use_gpu, "use_gpu must be true in VLLMBufferLayerwiseGPUConnector"
+        assert "dtype" in kwargs, "dtype should be provided to create a GPU buffer."
+        assert "device" in kwargs, "device should be provided to create a GPU buffer."
+
+        self.dtype = kwargs["dtype"]
+        self.device = kwargs["device"]
+
+        self.load_stream = torch.cuda.Stream()
+        self.store_stream = torch.cuda.Stream()
+
+        self.buffer_mapping: dict[int, MemoryObj] = {}
+
+        # track gap positions between blended chunks
+        self.current_gap_positions = None
+
+        self.use_gpu = use_gpu
+        self.gpu_buffer_allocator = None
+        self.element_size = torch.tensor([], dtype=self.dtype).element_size()
+
+    def _lazy_initialize_buffer(self, kv_caches):
+        """
+        Lazily initialize the GPU buffer allocator if it is not initialized yet.
+        Currently, we use the `kv_caches` (kv cache pointer) to determine
+        the gpu buffer size in gpu connector.
+        Also, the first request might be a bit slower due to buffer creation.
+        """
+        if self.use_gpu and self.gpu_buffer_allocator is None:
+            logger.info("Lazily initializing GPU buffer.")
+            # NOTE (Jiayi): We use the first layer to determine the gpu buffer size.
+            # NOTE (Jiayi): Using the exact number of tokens in the first layer
+            # is okay since fragmentation shouldn't exist in the `gpu_buffer_allocator`
+            # in layerwise mode.
+
+            # flash attention: [num_layers, 2, num_blocks, block_size,
+            # num_heads, head_size]
+            # flash infer: [num_layers, num_blocks, 2, block_size, num_heads, head_size]
+            assert kv_caches[0].shape[0] == 2 or kv_caches[0].shape[1] == 2, (
+                "The kv_caches should have shape [num_layers, 2, num_blocks, "
+                "block_size, num_heads, head_size] or "
+                "[num_layers, num_blocks, 2, block_size, num_heads, head_size]"
+            )
+
+            self.vllm_two_major = kv_caches[0].shape[0] == 2
+
+            if self.vllm_two_major:
+                k_cache_shape_per_layer = kv_caches[0][0].shape
+            else:
+                k_cache_shape_per_layer = kv_caches[0][:, 0].shape
+            # [2, 23717, 16, 8, 128]
+            max_tokens = k_cache_shape_per_layer[0] * k_cache_shape_per_layer[1]
+
+            gpu_buffer_size_ratio = max(float(os.getenv("GPU_BUFFER_SIZE_RATIO", 2.0)), 2.0)
+            num_elements = k_cache_shape_per_layer.numel() * gpu_buffer_size_ratio
+            gpu_buffer_size = int(num_elements * self.element_size)
+            self.gpu_buffer_allocator = GPUMemoryAllocator(
+                gpu_buffer_size, device=self.device
+            )
+            logger.info(f"Lazily initializing GPU buffer (max tokens={max_tokens}, size={gpu_buffer_size / 1024**2:.2f} MB).")
+
+    def get_kv(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Get the KV cache for the given layer ID.
+        This function is used to get the KV cache from the GPU buffer.
+        """
+        if layer_id not in self.buffer_mapping:
+            raise ValueError(f"Layer {layer_id} is not loaded into GPU buffer.")
+
+        gpu_buffer = self.buffer_mapping[layer_id].tensor
+        assert gpu_buffer is not None
+        return gpu_buffer[0], gpu_buffer[1]
+
+    def batch_get_kv(self, layer_id: int):
+        if layer_id not in self.buffer_mapping:
+            raise ValueError(f"Layer {layer_id} is not loaded into GPU buffer.")
+
+        gpu_buffer = self.buffer_mapping[layer_id].tensor
+        return gpu_buffer[0], gpu_buffer[1]
+
+    def to_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
+        """ """
+
+        raise NotImplementedError
+
+    def from_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
+        """ """
+
+        raise NotImplementedError
+
+    @_lmcache_nvtx_annotate
+    def batched_to_gpu(self, starts: List[int], ends: List[int], **kwargs):
+        """
+        This function is a generator that moves the KV cache from the memory
+        objects to buffer GPU memory. In each iteration i, it (1) loads the KV
+        cache of layer i from CPU -> GPU buffer, (2) recovers the positional
+        encoding of the layer i-1's KV cache in the GPU buffer, and (3)
+        moves the KV cache of layer i-2 from GPU buffer to paged GPU memory.
+        In total, this the generator will yield num_layers + 2 times.
+
+        :param starts: The starting indices of the KV cache in the corresponding
+            token sequence.
+
+        :param ends: The ending indices of the KV cache in the corresponding
+            token sequence.
+        """
+        self.initialize_kvcaches_ptr(**kwargs)
+        assert self.kvcaches is not None, (
+            "kvcaches should be provided in kwargs or initialized beforehand."
+        )
+
+        if "slot_mapping" not in kwargs:
+            raise ValueError("'slot_mapping' should be provided in kwargs.")
+
+        if self.fused_rotary_emb is None and self.cache_positions:
+            # TODO(Jiayi): Make this more elegant
+            self.lmc_model = LMCBlenderBuilder.get(ENGINE_NAME).layerwise_model
+            self.fused_rotary_emb = self.lmc_model.fused_rotary_emb
+
+        slot_mapping: torch.Tensor = kwargs["slot_mapping"]
+
+        self._lazy_initialize_buffer(self.kvcaches)
+
+        num_all_tokens = ends[-1] - starts[0]
+        slot_mapping_full = slot_mapping[starts[0] : ends[-1]]
+
+        # compute gap positions
+        gap_mask = torch.ones(
+            num_all_tokens, dtype=torch.bool, device=slot_mapping_full.device
+        )
+        buf_offset = starts[0]
+
+        for start, end in zip(starts, ends, strict=False):
+            gap_mask[start - buf_offset : end - buf_offset] = False
+
+        self.current_gap_positions = torch.where(gap_mask)[0]
+
+        buf_offset = starts[0]
+        if self.cache_positions:
+            new_positions_full = torch.arange(
+                starts[0], ends[-1], dtype=torch.int64, device=self.kvcaches[0].device
+            )
+
+        buffer_shape = self.get_shape(num_all_tokens)
+        assert self.gpu_buffer_allocator is not None
+        compute_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+            buffer_shape, self.dtype, MemoryFormat.KV_2TD
+        )
+        load_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+            buffer_shape, self.dtype, MemoryFormat.KV_2TD
+        )
+        assert compute_gpu_buffer_obj is not None, (
+            "Failed to allocate GPU buffer in GPUConnector"
+        )
+        assert load_gpu_buffer_obj is not None, (
+            "Failed to allocate GPU buffer in GPUConnector"
+        )
+        assert compute_gpu_buffer_obj.tensor is not None
+        assert load_gpu_buffer_obj.tensor is not None
+
+        # current_stream = torch.cuda.current_stream()
+
+        if self.cache_positions:
+            old_positions_full = torch.zeros(
+                (num_all_tokens,), dtype=torch.int64, device=self.kvcaches[0].device
+            )
+        for layer_id in range(self.num_layers + 2):
+            if layer_id > 1:
+                lmc_ops.single_layer_kv_transfer(
+                    self.buffer_mapping[layer_id - 2].tensor,
+                    self.kvcaches[layer_id - 2],
+                    slot_mapping_full,
+                    False,
+                    False,  # shape is [2, num_tokens, hidden_dim]
+                    self.vllm_two_major,
+                )
+                del self.buffer_mapping[layer_id - 2]
+
+                logger.debug(f"Finished loading layer {layer_id - 2} into paged memory")
+
+            if layer_id > 0 and layer_id <= self.num_layers:
+                # NOTE: wait until both compute and load streams are done
+                torch.cuda.synchronize()
+
+                # ping-pong the buffers
+                compute_gpu_buffer_obj, load_gpu_buffer_obj = (
+                    load_gpu_buffer_obj,
+                    compute_gpu_buffer_obj,
+                )
+
+                if self.cache_positions:
+                    assert compute_gpu_buffer_obj.tensor is not None
+
+                    compute_gpu_buffer_obj.tensor[0] = self.fused_rotary_emb(
+                        old_positions_full,
+                        new_positions_full,
+                        compute_gpu_buffer_obj.tensor[0],
+                    )
+
+                # gap zeroing after RoPE
+                if self.current_gap_positions.numel():
+                    compute_gpu_buffer_obj.tensor[:, self.current_gap_positions] = 0.0
+
+                self.buffer_mapping[layer_id - 1] = compute_gpu_buffer_obj
+
+                logger.debug(f"Finished loading layer {layer_id - 1} into buffer")
+
+            if layer_id < self.num_layers:
+                memory_objs_layer = yield
+
+                with torch.cuda.stream(self.load_stream):
+                    for start, end, memory_obj in zip(
+                        starts, ends, memory_objs_layer, strict=False
+                    ):
+                        assert memory_obj.metadata.fmt == MemoryFormat.KV_2TD
+                        assert load_gpu_buffer_obj.tensor is not None
+                        load_gpu_buffer_obj.tensor[0][
+                            start - buf_offset : end - buf_offset
+                        ].copy_(memory_obj.tensor[0], non_blocking=True)
+
+                        load_gpu_buffer_obj.tensor[1][
+                            start - buf_offset : end - buf_offset
+                        ].copy_(memory_obj.tensor[1], non_blocking=True)
+
+                        if self.cache_positions and layer_id == 0 and hasattr(memory_obj.metadata, "old_positions"):
+                            old_positions_full[
+                                start - buf_offset : end - buf_offset
+                            ] = memory_obj.metadata.old_positions
+                    
+                    # self.load_stream.synchronize()
+                    # total_transfer_time += _start_evt.elapsed_time(_end_evt)
+           
+            elif layer_id == self.num_layers:
+                yield
+
+        # free the buffer memory
+        load_gpu_buffer_obj.ref_count_down()
+        compute_gpu_buffer_obj.ref_count_down()
+
+        assert len(self.buffer_mapping) == 0, (
+            "There are still layers in the buffer mapping after "
+            "releasing the GPU buffers."
+        )
+
+        yield
+
+    # TODO(Jiayi): Reduce repetitive operations in `batched_to_gpu`
+    # and `batched_from_gpu`.
+    @_lmcache_nvtx_annotate
+    def batched_from_gpu(
+        self,
+        memory_objs: Union[List[List[MemoryObj]], List[MemoryObj]],
+        starts: List[int],
+        ends: List[int],
+        **kwargs,
+    ):
+        """
+        This function is a generator that moves the KV cache from the paged GPU
+        memory to the memory objects. The first iteration will prepare some
+        related metadata and initiate the transfer in the first layer. In each
+        of the following iterations, it will first wait until the storing of
+        previous layer finishes, and then initiate string the KV cache of the
+        current layer one. The storing process of the KV cache is paged GPU
+        memory -> GPU buffer -> memory objects. The last iteration simply waits
+        for the last layer to finish.
+        In total, this the generator will yield num_layers + 1 times.
+
+        :param memory_objs: The memory objects to store the KV cache. The first
+            dimension is the number of layers, and the second dimension is the
+            number of memory objects (i.e., number of chunks) for each layer.
+
+        :param starts: The starting indices of the KV cache in the corresponding
+            token sequence.
+
+        :param ends: The ending indices of the KV cache in the corresponding
+            token sequence.
+
+        :raises ValueError: If 'kvcaches' is not provided in kwargs.
+
+        :raises ValueError: If 'slot_mapping' is not provided in kwargs.
+        """
+
+        self.initialize_kvcaches_ptr(**kwargs)
+        assert self.kvcaches is not None, (
+            "kvcaches should be provided in kwargs or initialized beforehand."
+        )
+
+        if "slot_mapping" not in kwargs:
+            raise ValueError("'slot_mapping' should be provided in kwargs.")
+
+        slot_mapping: torch.Tensor = kwargs["slot_mapping"]
+
+        self._lazy_initialize_buffer(self.kvcaches)
+
+        buf_start = 0
+        slot_mapping_chunks = []
+        buf_starts_ends = []
+        old_positions_chunks = []
+        for start, end in zip(starts, ends, strict=False):
+            buf_end = buf_start + end - start
+            buf_starts_ends.append((buf_start, buf_end))
+            slot_mapping_chunks.append(slot_mapping[start:end])
+            buf_start = buf_end
+            if self.cache_positions:
+                old_positions_chunks.append(
+                    torch.arange(
+                        start, end, device=self.kvcaches[0].device, dtype=torch.int64
+                    )
+                )
+
+        slot_mapping_full = torch.cat(slot_mapping_chunks, dim=0)
+
+        num_tokens = len(slot_mapping_full)
+        buffer_shape = self.get_shape(num_tokens)
+        assert self.gpu_buffer_allocator is not None
+        tmp_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+            buffer_shape, self.dtype, MemoryFormat.KV_2TD
+        )
+        assert tmp_gpu_buffer_obj is not None, (
+            "Failed to allocate GPU buffer in GPUConnector"
+        )
+        assert tmp_gpu_buffer_obj.tensor is not None
+
+        current_stream = torch.cuda.current_stream()
+
+        for layer_id in range(self.num_layers):
+            memory_objs_layer = memory_objs[layer_id]
+            # kvcaches -> gpu_buffer -> memobj
+            with torch.cuda.stream(self.store_stream):
+                self.store_stream.wait_stream(current_stream)
+                lmc_ops.single_layer_kv_transfer(
+                    tmp_gpu_buffer_obj.tensor,
+                    self.kvcaches[layer_id],
+                    slot_mapping_full,
+                    True,
+                    False,  # shape is [2, num_tokens, hidden_dim]
+                    self.vllm_two_major,
+                )
+                for (buf_start, buf_end), memory_obj, old_positions in zip(
+                    buf_starts_ends,
+                    memory_objs_layer,
+                    old_positions_chunks,
+                    strict=False,
+                ):
+                    assert memory_obj.tensor is not None
+                    memory_obj.tensor[0].copy_(
+                        tmp_gpu_buffer_obj.tensor[0][buf_start:buf_end],
+                        non_blocking=True,
+                    )
+                    memory_obj.tensor[1].copy_(
+                        tmp_gpu_buffer_obj.tensor[1][buf_start:buf_end],
+                        non_blocking=True,
+                    )
+                    if self.cache_positions:
+                        memory_obj.metadata.old_positions = old_positions
+
+            yield
+            self.store_stream.synchronize()
+            logger.debug(f"Finished offloading layer {layer_id}")
+
+        # free the buffer memory
+        tmp_gpu_buffer_obj.ref_count_down()
+        yield
+    
+    def get_shape(self, num_tokens: int) -> torch.Size:
+        return torch.Size([2, num_tokens, self.hidden_dim_size])
+
+    @_lmcache_nvtx_annotate
+    def batch_to_gpu_multi_request_v0(
+        self,
+        all_starts: List[List[int]],
+        all_ends: List[List[int]],
+        all_slot_mappings: List[torch.Tensor],
+        **kwargs
+    ):
+        # ========== Initialization ==========
+        self.initialize_kvcaches_ptr(**kwargs)
+        assert self.kvcaches is not None, (
+            "kvcaches should be provided in kwargs or initialized beforehand."
+        )
+        
+        if self.fused_rotary_emb is None:
+            self.lmc_model = LMCBlenderBuilder.get(ENGINE_NAME).layerwise_model
+            self.fused_rotary_emb = self.lmc_model.fused_rotary_emb
+        
+        self._lazy_initialize_buffer(self.kvcaches)
+        
+        # ========== Calculate buffer offsets for each request ==========
+        # Use parallel lists for efficient access
+        num_requests = len(all_starts)
+        buffer_starts = []
+        buffer_ends = []
+        slot_mappings = []
+        num_tokens_list = []
+        all_gap_positions = []
+        new_positions_list = []
+        global_buffer_offset = 0
+        
+        for req_idx in range(num_requests):
+            starts = all_starts[req_idx]
+            ends = all_ends[req_idx]
+            
+            if not starts:  # Empty request (no cache hits)
+                buffer_starts.append(global_buffer_offset)
+                buffer_ends.append(global_buffer_offset)
+                slot_mappings.append(all_slot_mappings[req_idx])
+                num_tokens_list.append(0)
+                continue
+            
+            req_start = starts[0]
+            req_end = ends[-1]
+            num_tokens = req_end - req_start
+            
+            buffer_starts.append(global_buffer_offset)
+            buffer_ends.append(global_buffer_offset + num_tokens)
+            slot_mappings.append(all_slot_mappings[req_idx][req_start:req_end])
+            num_tokens_list.append(num_tokens)
+                
+            gap_mask = torch.ones(num_tokens, dtype=torch.bool, device=self.kvcaches[0].device)
+            for start, end in zip(starts, ends):
+                gap_mask[start - req_start : end - req_start] = False
+            gap_positions = torch.where(gap_mask)[0]
+            if gap_positions.numel() > 0:
+                all_gap_positions.append(gap_positions + global_buffer_offset)
+            
+            # Prepare positions for this request
+            req_positions = torch.arange(
+                req_start,
+                req_end,
+                dtype=torch.int64,
+                device=self.kvcaches[0].device
+            )
+            new_positions_list.append(req_positions)
+
+            global_buffer_offset += num_tokens
+
+        if global_buffer_offset == 0:
+            for _ in range(self.num_layers + 2):
+                yield
+            return
+        
+        all_gap_positions_tensor = torch.cat(all_gap_positions, dim=0) if len(all_gap_positions) > 0 else None
+        new_positions_full = torch.cat(new_positions_list, dim=0)
+        
+        buffer_shape = self.get_shape(global_buffer_offset)
+        assert self.gpu_buffer_allocator is not None
+        
+        compute_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+            buffer_shape, self.dtype, MemoryFormat.KV_2TD
+        )
+        load_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+            buffer_shape, self.dtype, MemoryFormat.KV_2TD
+        )
+        
+        assert compute_gpu_buffer_obj is not None
+        assert load_gpu_buffer_obj is not None
+        assert compute_gpu_buffer_obj.tensor is not None
+        assert load_gpu_buffer_obj.tensor is not None
+        
+        # ========== Prepare positions ==========
+        old_positions_full = torch.zeros(
+            (global_buffer_offset,),
+            dtype=torch.int64,
+            device=self.kvcaches[0].device
+        )
+        
+        # _start_evt = torch.cuda.Event(enable_timing=True)
+        # _end_evt = torch.cuda.Event(enable_timing=True)
+        # _transfer_time = 0.0
+        # ========== Main loop: process layer by layer ==========
+        for layer_id in range(self.num_layers + 2):
+            # --- Phase 1: Write layer i-2 from buffer to paged memory ---
+            if layer_id > 1:
+                write_layer_id = layer_id - 2
+                
+                for req_idx in range(num_requests):
+                    if num_tokens_list[req_idx] == 0:
+                        continue
+                
+                    req_kv = self.buffer_mapping[write_layer_id].tensor[
+                        :, buffer_starts[req_idx]:buffer_ends[req_idx], :
+                    ]
+                    lmc_ops.single_layer_kv_transfer(
+                        req_kv,
+                        self.kvcaches[write_layer_id],
+                        slot_mappings[req_idx],
+                        False,
+                        False,
+                        self.vllm_two_major,
+                    )
+                
+                del self.buffer_mapping[write_layer_id]
+            
+            # --- Phase 2: Apply RoPE to layer i-1 and set to buffer_mapping ---
+            if layer_id > 0 and layer_id <= self.num_layers:
+                torch.cuda.synchronize()
+                
+                # Ping-pong buffers
+                compute_gpu_buffer_obj, load_gpu_buffer_obj = (
+                    load_gpu_buffer_obj,
+                    compute_gpu_buffer_obj,
+                )
+                
+                if self.cache_positions:
+                    assert compute_gpu_buffer_obj.tensor is not None
+                    compute_gpu_buffer_obj.tensor[0] = self.fused_rotary_emb(
+                        old_positions_full,
+                        new_positions_full,
+                        compute_gpu_buffer_obj.tensor[0],
+                    )
+                
+                if all_gap_positions_tensor is not None:
+                    compute_gpu_buffer_obj.tensor[:, all_gap_positions_tensor] = 0.0
+                
+                self.buffer_mapping[layer_id - 1] = compute_gpu_buffer_obj
+            
+            # --- Phase 3: Load layer i from CPU to GPU buffer ---
+            if layer_id < self.num_layers:
+                memory_objs_layer = yield
+
+                with torch.cuda.stream(self.load_stream):
+                    # _start_evt.record()
+                    mem_obj_idx = 0
+                    for req_idx in range(num_requests):
+                        if num_tokens_list[req_idx] == 0:
+                            continue
+                        
+                        num_chunks = len(all_starts[req_idx])
+                        
+                        for chunk_idx in range(num_chunks):
+                            memory_obj = memory_objs_layer[mem_obj_idx]
+                            mem_obj_idx += 1
+                            
+                            start = all_starts[req_idx][chunk_idx]
+                            end = all_ends[req_idx][chunk_idx]       
+                            
+                            assert memory_obj.metadata.fmt == MemoryFormat.KV_2TD
+                            assert load_gpu_buffer_obj.tensor is not None
+
+                            buf_start = buffer_starts[req_idx] + (start - all_starts[req_idx][0])
+                            buf_end = buffer_starts[req_idx] + (end - all_starts[req_idx][0])
+                            # print(f"{req_idx}-{chunk_idx}   buf: {buf_start} to {buf_end}")
+                            # print(f"    {buf_start} = {buffer_starts[req_idx]} + ({start} - {all_starts[req_idx][0]})")
+                            # print(f"    {buf_end} = {buffer_starts[req_idx]} + ({end} - {all_starts[req_idx][0]})")
+                            
+                            load_gpu_buffer_obj.tensor[0][buf_start:buf_end].copy_(
+                                memory_obj.tensor[0], non_blocking=True
+                            )
+                            load_gpu_buffer_obj.tensor[1][buf_start:buf_end].copy_(
+                                memory_obj.tensor[1], non_blocking=True
+                            )
+                            # print(f"==> {memory_obj.tensor[0].shape} {memory_obj.tensor[1].shape}")
+                            
+                            # First layer: read old_positions
+                            if layer_id == 0 and hasattr(memory_obj.metadata, "old_positions"):
+                                # print(f"==> {memory_obj.metadata.old_positions.shape}")
+                                old_positions_full[buf_start:buf_end] = (
+                                    memory_obj.metadata.old_positions
+                                )
+                    # _end_evt.record()
+                    # self.load_stream.synchronize()
+                    # _transfer_time += _start_evt.elapsed_time(_end_evt)
+            
+            elif layer_id == self.num_layers:
+                yield
+        
+        # logger.info(f"[TRANSFER] Total time: {_transfer_time:.4f} ms")
+        # ========== Cleanup ==========
+        load_gpu_buffer_obj.ref_count_down()
+        compute_gpu_buffer_obj.ref_count_down()
+        
+        assert len(self.buffer_mapping) == 0
+        
+        yield
+ 
+    @_lmcache_nvtx_annotate
+    def batch_to_gpu_multi_request_v2(
+        self,
+        all_starts: List[List[int]],
+        all_ends: List[List[int]],
+        all_slot_mappings: torch.Tensor,
+        **kwargs
+    ):
+        # ========== Initialization ==========
+        self.initialize_kvcaches_ptr(**kwargs)
+        assert self.kvcaches is not None, (
+            "kvcaches should be provided in kwargs or initialized beforehand."
+        )
+        
+        if self.fused_rotary_emb is None:
+            self.lmc_model = LMCBlenderBuilder.get(ENGINE_NAME).layerwise_model
+            self.fused_rotary_emb = self.lmc_model.fused_rotary_emb
+        
+        self._lazy_initialize_buffer(self.kvcaches)
+        
+        # ========== Calculate buffer offsets for each request ==========
+        # Use parallel lists for efficient access
+        num_requests = len(all_starts)
+        buffer_starts = []
+        buffer_ends = []
+        slot_mappings = []
+        num_tokens_list = []
+        all_gap_positions = []
+        new_positions_list = []
+        global_buffer_offset = 0
+        
+        for req_idx in range(num_requests):
+            starts = all_starts[req_idx]
+            ends = all_ends[req_idx]
+            
+            assert len(starts) > 0
+
+            req_start = starts[0]
+            req_end = ends[-1]
+            num_tokens = req_end - req_start
+            
+            buffer_starts.append(global_buffer_offset)
+            buffer_ends.append(global_buffer_offset + num_tokens)
+            num_tokens_list.append(num_tokens)
+
+            gap_mask = torch.ones(num_tokens, dtype=torch.bool, device=self.kvcaches[0].device)
+            for start, end in zip(starts, ends):
+                gap_mask[start - req_start : end - req_start] = False
+            gap_positions = torch.where(gap_mask)[0]
+            if gap_positions.numel() > 0:
+                all_gap_positions.append(gap_positions + global_buffer_offset)
+            
+            # Prepare positions for this request
+            req_positions = torch.arange(
+                req_start,
+                req_end,
+                dtype=torch.int64,
+                device=self.kvcaches[0].device
+            )
+            new_positions_list.append(req_positions)
+
+            global_buffer_offset += num_tokens
+
+        if global_buffer_offset == 0:
+            for _ in range(self.num_layers + 2):
+                yield
+            return
+        
+        all_gap_positions_tensor = torch.cat(all_gap_positions, dim=0) if len(all_gap_positions) > 0 else None
+        new_positions_full = torch.cat(new_positions_list, dim=0)
+        
+        buffer_shape = self.get_shape(global_buffer_offset)
+        assert self.gpu_buffer_allocator is not None
+        
+        compute_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+            buffer_shape, self.dtype, MemoryFormat.KV_2TD
+        )
+        load_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+            buffer_shape, self.dtype, MemoryFormat.KV_2TD
+        )
+
+        pinned_buffer_0 = torch.empty(buffer_shape[1:], dtype=self.dtype, device='cpu', pin_memory=True)
+        pinned_buffer_1 = torch.empty(buffer_shape[1:], dtype=self.dtype, device='cpu', pin_memory=True)
+
+        assert compute_gpu_buffer_obj is not None
+        assert load_gpu_buffer_obj is not None
+        assert compute_gpu_buffer_obj.tensor is not None
+        assert load_gpu_buffer_obj.tensor is not None
+        
+        # ========== Prepare positions ==========
+        old_positions_full = torch.zeros(
+            (global_buffer_offset,),
+            dtype=torch.int64,
+            device=self.kvcaches[0].device
+        )
+        
+        if PROFILE_PIPLINE:
+            phase1_events = []  # (start, end) for write to paged memory
+            phase2_events = []  # (start, end) for RoPE application
+            phase3_events = []  # (start, end) for CPU->GPU transfer
+            
+            phase1_times = []
+            phase2_times = []
+            phase3_cpu_copy_times = []
+            phase3_gpu_transfer_times = []
+        
+        # ========== Main loop: process layer by layer ==========
+        for layer_id in range(self.num_layers + 2):
+            # --- Phase 1: Write layer i-2 from buffer to paged memory ---
+            if layer_id > 1:
+                write_layer_id = layer_id - 2
+
+                if PROFILE_PIPLINE:
+                    start_evt = torch.cuda.Event(enable_timing=True)
+                    end_evt = torch.cuda.Event(enable_timing=True)
+                    start_evt.record()
+
+                lmc_ops.single_layer_kv_transfer(
+                    self.buffer_mapping[write_layer_id].tensor,
+                    self.kvcaches[write_layer_id],
+                    all_slot_mappings,
+                    False,          # direction
+                    False,          # token_major
+                    self.vllm_two_major
+                )
+                if PROFILE_PIPLINE:
+                    end_evt.record()
+                    phase1_events.append((start_evt, end_evt))
+                del self.buffer_mapping[write_layer_id]
+
+            # --- Phase 2: Apply RoPE to layer i-1 and set to buffer_mapping ---
+            if layer_id > 0 and layer_id <= self.num_layers:
+                if PROFILE_PIPLINE:
+                    sync_start_evt = torch.cuda.Event(enable_timing=True)
+                    sync_end_evt = torch.cuda.Event(enable_timing=True)
+                    rope_start_evt = torch.cuda.Event(enable_timing=True)
+                    rope_end_evt = torch.cuda.Event(enable_timing=True)
+                    
+                    sync_start_evt.record()
+                    torch.cuda.synchronize()
+                    sync_end_evt.record()
+                
+                # Ping-pong buffers
+                compute_gpu_buffer_obj, load_gpu_buffer_obj = (
+                    load_gpu_buffer_obj,
+                    compute_gpu_buffer_obj,
+                )
+                if PROFILE_PIPLINE:
+                    rope_start_evt.record()
+
+                if self.cache_positions:
+                    assert compute_gpu_buffer_obj.tensor is not None
+                    compute_gpu_buffer_obj.tensor[0] = self.fused_rotary_emb(
+                        old_positions_full,
+                        new_positions_full,
+                        compute_gpu_buffer_obj.tensor[0],
+                    )
+                
+                if all_gap_positions_tensor is not None:
+                    compute_gpu_buffer_obj.tensor[:, all_gap_positions_tensor] = 0.0
+                    
+                if PROFILE_PIPLINE:
+                    rope_end_evt.record()                
+                    phase2_events.append((sync_start_evt, sync_end_evt, rope_start_evt, rope_end_evt))
+
+                self.buffer_mapping[layer_id - 1] = compute_gpu_buffer_obj
+            
+            # --- Phase 3: Load layer i from CPU to GPU buffer ---
+            # cpu_buffer_0 = torch.empty_like(pinned_buffer_0, device="cpu")
+            # cpu_buffer_1 = torch.empty_like(pinned_buffer_1, device="cpu")
+            if layer_id < self.num_layers:
+                memory_objs_layer = yield
+
+                if PROFILE_PIPLINE:
+                    t_cpu_copy_start = time.perf_counter()
+                mem_obj_idx = 0
+                for req_idx in range(num_requests):
+                    if num_tokens_list[req_idx] == 0:
+                        continue
+
+                    num_chunks = len(all_starts[req_idx])
+
+                    for chunk_idx in range(num_chunks):
+                        memory_obj = memory_objs_layer[mem_obj_idx]
+                        mem_obj_idx += 1
+
+                        start = all_starts[req_idx][chunk_idx]
+                        end = all_ends[req_idx][chunk_idx]
+                        
+                        buf_start = buffer_starts[req_idx] + (start - all_starts[req_idx][0])
+                        buf_end = buffer_starts[req_idx] + (end - all_starts[req_idx][0])
+
+                        pinned_buffer_0[buf_start:buf_end] = memory_obj.tensor[0]
+                        pinned_buffer_1[buf_start:buf_end] = memory_obj.tensor[1]
+                        # cpu_buffer_0[buf_start:buf_end] = memory_obj.tensor[0]
+                        # cpu_buffer_1[buf_start:buf_end] = memory_obj.tensor[1]
+                        
+                        if layer_id == 0 and hasattr(memory_obj.metadata, "old_positions"):
+                            old_positions_full[buf_start:buf_end] = (
+                                memory_obj.metadata.old_positions
+                            )
+                
+                if PROFILE_PIPLINE:
+                    t_cpu_copy_end = time.perf_counter()
+                    phase3_cpu_copy_times.append(t_cpu_copy_end - t_cpu_copy_start)
+                    transfer_start_evt = torch.cuda.Event(enable_timing=True)
+                    transfer_end_evt = torch.cuda.Event(enable_timing=True)
+                
+                # pinned_buffer_0.copy_(cpu_buffer_0, non_blocking=True)
+                # pinned_buffer_1.copy_(cpu_buffer_1, non_blocking=True)
+                
+                with torch.cuda.stream(self.load_stream):
+                    with torch.cuda.nvtx.range(f"transfer_{layer_id}"):
+                        if PROFILE_PIPLINE:
+                            transfer_start_evt.record(self.load_stream)
+                            load_gpu_buffer_obj.tensor[0].copy_(pinned_buffer_0, non_blocking=True)
+                            load_gpu_buffer_obj.tensor[1].copy_(pinned_buffer_1, non_blocking=True)
+                            transfer_end_evt.record(self.load_stream)
+                        else:
+                            load_gpu_buffer_obj.tensor[0].copy_(pinned_buffer_0, non_blocking=True)
+                            load_gpu_buffer_obj.tensor[1].copy_(pinned_buffer_1, non_blocking=True)
+
+                if PROFILE_PIPLINE:
+                    phase3_events.append((transfer_start_evt, transfer_end_evt))
+            
+            elif layer_id == self.num_layers:
+                yield
+        
+        if PROFILE_PIPLINE:
+            torch.cuda.synchronize()
+            
+            for start_evt, end_evt in phase1_events:
+                phase1_times.append(start_evt.elapsed_time(end_evt))
+            
+            phase2_sync_times = []
+            phase2_rope_times = []
+            for sync_start, sync_end, rope_start, rope_end in phase2_events:
+                phase2_sync_times.append(sync_start.elapsed_time(sync_end))
+                phase2_rope_times.append(rope_start.elapsed_time(rope_end))
+            
+            for transfer_start, transfer_end in phase3_events:
+                phase3_gpu_transfer_times.append(transfer_start.elapsed_time(transfer_end))
+            
+            if phase1_times:
+                logger.info(
+                    f"[v2 Phase 1] Buffer->Paged write: "
+                    f"avg={sum(phase1_times)/len(phase1_times):.2f}ms, "
+                    f"min={min(phase1_times):.2f}ms, max={max(phase1_times):.2f}ms, "
+                    f"total={sum(phase1_times):.2f}ms"
+                )
+            
+            if phase2_sync_times:
+                logger.info(
+                    f"[v2 Phase 2] Sync: avg={sum(phase2_sync_times)/len(phase2_sync_times):.2f}ms, "
+                    f"total={sum(phase2_sync_times):.2f}ms | "
+                    f"RoPE: avg={sum(phase2_rope_times)/len(phase2_rope_times):.2f}ms, "
+                    f"total={sum(phase2_rope_times):.2f}ms"
+                )
+            
+            if phase3_cpu_copy_times:
+                logger.info(
+                    f"[v2 Phase 3] CPU copy: avg={sum(phase3_cpu_copy_times)/len(phase3_cpu_copy_times)*1000:.2f}ms, "
+                    f"total={sum(phase3_cpu_copy_times)*1000:.2f}ms | "
+                    f"GPU transfer: avg={sum(phase3_gpu_transfer_times)/len(phase3_gpu_transfer_times):.2f}ms, "
+                    f"total={sum(phase3_gpu_transfer_times):.2f}ms"
+                )
+            
+            total_time = sum(phase1_times) + sum(phase2_sync_times) + sum(phase2_rope_times) + sum(phase3_gpu_transfer_times)
+            total_bytes = global_buffer_offset * self.hidden_dim_size * 2 * self.element_size * self.num_layers
+            logger.info(
+                f"[v2 Overall] Total GPU time: {total_time:.2f}ms, "
+                f"Data: {total_bytes/(1024**2):.2f}MB, "
+                f"Throughput: {total_bytes/total_time/(1024**2):.2f}GB/s"
+            )
+        
+        # ========== Cleanup ==========
+        load_gpu_buffer_obj.ref_count_down()
+        compute_gpu_buffer_obj.ref_count_down()
+        
+        assert len(self.buffer_mapping) == 0
+        
+        yield
+
+    @_lmcache_nvtx_annotate
+    def batch_to_gpu_multi_request_v3(
+        self,
+        all_starts: List[List[int]],
+        all_ends: List[List[int]],
+        all_slot_mappings: torch.Tensor,
+        **kwargs
+    ):
+        # ========== Initialization ==========
+        self.initialize_kvcaches_ptr(**kwargs)
+        assert self.kvcaches is not None, (
+            "kvcaches should be provided in kwargs or initialized beforehand."
+        )
+        
+        if self.fused_rotary_emb is None:
+            self.lmc_model = LMCBlenderBuilder.get(ENGINE_NAME).layerwise_model
+            self.fused_rotary_emb = self.lmc_model.fused_rotary_emb
+        
+        self._lazy_initialize_buffer(self.kvcaches)
+        
+        # ========== Calculate buffer offsets for each request ==========
+        # Use parallel lists for efficient access
+        num_requests = len(all_starts)
+        buffer_starts = []
+        buffer_ends = []
+        slot_mappings = []
+        num_tokens_list = []
+        all_gap_positions = []
+        new_positions_list = []
+        global_buffer_offset = 0
+        
+        for req_idx in range(num_requests):
+            starts = all_starts[req_idx]
+            ends = all_ends[req_idx]
+            
+            if not starts:  # Empty request (no cache hits)
+                buffer_starts.append(global_buffer_offset)
+                buffer_ends.append(global_buffer_offset)
+                num_tokens_list.append(0)
+                continue
+            
+            req_start = starts[0]
+            req_end = ends[-1]
+            num_tokens = req_end - req_start
+            
+            buffer_starts.append(global_buffer_offset)
+            buffer_ends.append(global_buffer_offset + num_tokens)
+            num_tokens_list.append(num_tokens)
+                
+            gap_mask = torch.ones(num_tokens, dtype=torch.bool, device=self.kvcaches[0].device)
+            for start, end in zip(starts, ends):
+                gap_mask[start - req_start : end - req_start] = False
+            gap_positions = torch.where(gap_mask)[0]
+            if gap_positions.numel() > 0:
+                all_gap_positions.append(gap_positions + global_buffer_offset)
+            
+            # Prepare positions for this request
+            req_positions = torch.arange(
+                req_start,
+                req_end,
+                dtype=torch.int64,
+                device=self.kvcaches[0].device
+            )
+            new_positions_list.append(req_positions)
+
+            global_buffer_offset += num_tokens
+
+        if global_buffer_offset == 0:
+            for _ in range(self.num_layers + 2):
+                yield
+            return
+        
+        all_gap_positions_tensor = torch.cat(all_gap_positions, dim=0) if len(all_gap_positions) > 0 else None
+        new_positions_full = torch.cat(new_positions_list, dim=0)
+        
+        buffer_shape = self.get_shape(global_buffer_offset)
+        assert self.gpu_buffer_allocator is not None
+        
+        compute_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+            buffer_shape, self.dtype, MemoryFormat.KV_2TD
+        )
+        load_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+            buffer_shape, self.dtype, MemoryFormat.KV_2TD
+        )
+        
+        assert compute_gpu_buffer_obj is not None
+        assert load_gpu_buffer_obj is not None
+        assert compute_gpu_buffer_obj.tensor is not None
+        assert load_gpu_buffer_obj.tensor is not None
+        
+        # ========== Prepare positions ==========
+        old_positions_full = torch.zeros(
+            (global_buffer_offset,),
+            dtype=torch.int64,
+            device=self.kvcaches[0].device
+        )
+
+        # transfer_start_events = []
+        # transfer_end_events = []
+        compute_stream = torch.cuda.current_stream()
+        h2d_done = [torch.cuda.Event(), torch.cuda.Event()]
+        compute_done = [torch.cuda.Event(), torch.cuda.Event()]
+        for e in compute_done:
+            e.record(compute_stream)
+        compute_buf = 0
+        load_buf = 1
+
+        # ========== Main loop: process layer by layer ==========
+        for layer_id in range(self.num_layers + 2):
+            # --- Phase 1: Write layer i-2 from buffer to paged memory ---
+            if layer_id > 1:
+                write_layer_id = layer_id - 2
+                lmc_ops.single_layer_kv_transfer(
+                    self.buffer_mapping[write_layer_id].tensor,
+                    self.kvcaches[write_layer_id],
+                    all_slot_mappings,
+                    False,          # direction
+                    False,          # token_major
+                    self.vllm_two_major
+                )
+                del self.buffer_mapping[write_layer_id]
+            
+            # --- Phase 2: Apply RoPE to layer i-1 and set to buffer_mapping ---
+            if layer_id > 0 and layer_id <= self.num_layers:
+                # _t0 = time.perf_counter()
+                # with torch.cuda.nvtx.range(f"layer_{layer_id}_sync"):
+                #     torch.cuda.synchronize()
+                # print(f"[{layer_id} sync] {(time.perf_counter() - _t0) * 1000:.4f} ms")
+
+                compute_stream.wait_event(h2d_done[compute_buf])
+                # Ping-pong buffers
+                compute_gpu_buffer_obj, load_gpu_buffer_obj = (
+                    load_gpu_buffer_obj,
+                    compute_gpu_buffer_obj,
+                )
+                
+                if self.cache_positions:
+                    assert compute_gpu_buffer_obj.tensor is not None
+                    compute_gpu_buffer_obj.tensor[0] = self.fused_rotary_emb(
+                        old_positions_full,
+                        new_positions_full,
+                        compute_gpu_buffer_obj.tensor[0],
+                    )
+                
+                if all_gap_positions_tensor is not None:
+                    compute_gpu_buffer_obj.tensor[:, all_gap_positions_tensor] = 0.0
+                
+                self.buffer_mapping[layer_id - 1] = compute_gpu_buffer_obj
+                compute_done[compute_buf].record(compute_stream)
+            
+            # --- Phase 3: Load layer i from CPU to GPU buffer ---
+            if layer_id < self.num_layers:
+                memory_objs_layer = yield
+                
+
+                # start_evt = torch.cuda.Event(enable_timing=True)
+                # end_evt = torch.cuda.Event(enable_timing=True)
+                # transfer_start_events.append(start_evt)
+                # transfer_end_events.append(end_evt)
+                # _layer_bytes = 0
+                
+                with torch.cuda.stream(self.load_stream):
+                    # start_evt.record(self.load_stream)
+                    self.load_stream.wait_event(compute_done[load_buf])
+                    
+                    mem_obj_idx = 0
+                    for req_idx in range(num_requests):
+                        if num_tokens_list[req_idx] == 0:
+                            continue
+                        
+                        num_chunks = len(all_starts[req_idx])
+                        
+                        for chunk_idx in range(num_chunks):
+                            memory_obj = memory_objs_layer[mem_obj_idx]
+                            mem_obj_idx += 1
+                            
+                            start = all_starts[req_idx][chunk_idx]
+                            end = all_ends[req_idx][chunk_idx]       
+
+                            buf_start = buffer_starts[req_idx] + (start - all_starts[req_idx][0])
+                            buf_end = buffer_starts[req_idx] + (end - all_starts[req_idx][0])
+
+                            with torch.cuda.nvtx.range(f"transfer_{layer_id}_{req_idx}_{chunk_idx}"):
+                                # load_gpu_buffer_obj.tensor[0][buf_start:buf_end].copy_(
+                                #     memory_obj.tensor[0], non_blocking=True
+                                # )
+                                # load_gpu_buffer_obj.tensor[1][buf_start:buf_end].copy_(
+                                #     memory_obj.tensor[1], non_blocking=True
+                                # )
+                                load_gpu_buffer_obj.tensor[:, buf_start:buf_end].copy_(
+                                    memory_obj.tensor, non_blocking=True
+                                )
+                                # _layer_bytes += 2 * memory_obj.tensor[0].numel() * memory_obj.tensor[0].element_size()
+                            
+                            if layer_id == 0 and hasattr(memory_obj.metadata, "old_positions"):
+                                old_positions_full[buf_start:buf_end] = (
+                                    memory_obj.metadata.old_positions
+                                )
+                        
+                    h2d_done[load_buf].record(self.load_stream)
+                    compute_buf, load_buf = load_buf, compute_buf
+                    # end_evt.record(self.load_stream)
+
+            elif layer_id == self.num_layers:
+                yield
+
+        # ========== Cleanup ==========
+        load_gpu_buffer_obj.ref_count_down()
+        compute_gpu_buffer_obj.ref_count_down()
+        
+        assert len(self.buffer_mapping) == 0
+        
+        # if transfer_end_events:
+        #     transfer_end_events[-1].synchronize()
+            
+        #     total_copy_time = 0.0
+        #     for i, (start_evt, end_evt) in enumerate(zip(transfer_start_events, transfer_end_events)):
+        #         elapsed = start_evt.elapsed_time(end_evt)
+        #         total_copy_time += elapsed
+        #         print(f"[layer {i}] Total pure copy time: {elapsed:.4f} ms", flush=True)
+            
+        #     print(f"[v3] Total pure copy: time = {total_copy_time:.4f} ms | {_layer_bytes / (1024 * 1024):.2f} MB | BW = {_layer_bytes / (1024 ** 3) / (total_copy_time / 1000):.2f} GB/s", flush=True)
+        
+        yield
+
+    @_lmcache_nvtx_annotate
+    def batch_to_gpu_multi_request_v4(
+        self,
+        all_starts: List[List[int]],
+        all_ends: List[List[int]],
+        all_slot_mappings: List[torch.Tensor],
+        **kwargs
+    ):
+        # ========== Initialization ==========
+        self.initialize_kvcaches_ptr(**kwargs)
+        assert self.kvcaches is not None, (
+            "kvcaches should be provided in kwargs or initialized beforehand."
+        )
+        
+        if self.fused_rotary_emb is None:
+            self.lmc_model = LMCBlenderBuilder.get(ENGINE_NAME).layerwise_model
+            self.fused_rotary_emb = self.lmc_model.fused_rotary_emb
+        
+        # ========== Calculate buffer offsets for each request ==========
+        # Use parallel lists for efficient access
+        num_requests = len(all_starts)
+        buffer_starts = []
+        buffer_ends = []
+        slot_mappings = []
+        num_tokens_list = []
+        all_gap_positions = []
+        new_positions_list = []
+        global_buffer_offset = 0
+
+        for req_idx in range(num_requests):
+            starts = all_starts[req_idx]
+            ends = all_ends[req_idx]
+            
+            if not starts:  # Empty request (no cache hits)
+                buffer_starts.append(global_buffer_offset)
+                buffer_ends.append(global_buffer_offset)
+                slot_mappings.append(all_slot_mappings[req_idx])
+                num_tokens_list.append(0)
+                continue
+            
+            req_start = starts[0]
+            req_end = ends[-1]
+            num_tokens = req_end - req_start
+            
+            buffer_starts.append(global_buffer_offset)
+            buffer_ends.append(global_buffer_offset + num_tokens)
+            slot_mappings.append(all_slot_mappings[req_idx][req_start:req_end])
+            num_tokens_list.append(num_tokens)
+                
+            gap_mask = torch.ones(num_tokens, dtype=torch.bool, device=self.kvcaches[0].device)
+            for start, end in zip(starts, ends):
+                gap_mask[start - req_start : end - req_start] = False
+            gap_positions = torch.where(gap_mask)[0]
+            if gap_positions.numel() > 0:
+                all_gap_positions.append(gap_positions + global_buffer_offset)
+            
+            # Prepare positions for this request
+            req_positions = torch.arange(
+                req_start,
+                req_end,
+                dtype=torch.int64,
+                device=self.kvcaches[0].device
+            )
+            new_positions_list.append(req_positions)
+
+            global_buffer_offset += num_tokens
+
+        if global_buffer_offset == 0:
+            for _ in range(self.num_layers + 2):
+                yield
+            return
+        
+        all_gap_positions_tensor = torch.cat(all_gap_positions, dim=0) if len(all_gap_positions) > 0 else None
+        new_positions_full = torch.cat(new_positions_list, dim=0)
+        
+        # ========== Prepare positions ==========
+        old_positions_full = torch.zeros(
+            (global_buffer_offset,),
+            dtype=torch.int64,
+            device=self.kvcaches[0].device
+        )
+
+        flat_slot_mappings = torch.cat(slot_mappings, dim=0)
+        flat_gap_slots = flat_slot_mappings[all_gap_positions_tensor] if all_gap_positions_tensor is not None else None
+        # ========== Main loop: process layer by layer ==========
+        for layer_id in range(self.num_layers + 2):
+            if layer_id > 0 and layer_id <= self.num_layers:
+                self.load_stream.synchronize()
+                apply_layer_id = layer_id - 1
+
+                k_cache = self.kvcaches[apply_layer_id][0].view(-1, self.hidden_dim_size)
+                v_cache = self.kvcaches[apply_layer_id][1].view(-1, self.hidden_dim_size)
+
+                self.k_tokens = k_cache[flat_slot_mappings]    # [T, hidden_size]
+                self.k_tokens = self.fused_rotary_emb(
+                    old_positions_full,
+                    new_positions_full,
+                    self.k_tokens,
+                )
+                k_cache[flat_slot_mappings] = self.k_tokens
+
+                if flat_gap_slots is not None:
+                    k_cache[flat_gap_slots] = 0.0
+                    v_cache[flat_gap_slots] = 0.0
+                self.v_tokens = v_cache[flat_slot_mappings]
+
+            if layer_id < self.num_layers:
+                memory_objs_layer = yield
+
+                with torch.cuda.stream(self.load_stream):
+                    mem_obj_idx = 0
+                    for req_idx in range(num_requests):
+                        if num_tokens_list[req_idx] == 0:
+                            continue
+
+                        num_chunks = len(all_starts[req_idx])
+                        req_first_start = all_starts[req_idx][0]
+                        req_buf_start = buffer_starts[req_idx]
+
+                        for chunk_idx in range(num_chunks):
+                            memory_obj = memory_objs_layer[mem_obj_idx]
+                            mem_obj_idx += 1
+
+                            assert memory_obj.metadata.fmt == MemoryFormat.KV_2TD
+
+                            # slot_mappings[req_idx] is already sliced [req_start:req_end]
+                            # so we need to use relative indices
+                            chunk_start = all_starts[req_idx][chunk_idx] - req_first_start
+                            chunk_end = all_ends[req_idx][chunk_idx] - req_first_start
+                            chunk_slots = slot_mappings[req_idx][chunk_start:chunk_end]
+                            
+                            lmc_ops.single_layer_kv_transfer(
+                                memory_obj.tensor,           # [2, chunk_tokens, hidden_size], pinned
+                                self.kvcaches[layer_id],    # paged kv cache for this layer
+                                chunk_slots,                # [chunk_tokens]
+                                False,                      # direction: host -> device
+                                False,                      # token_major
+                                self.vllm_two_major,
+                            )
+
+                            if layer_id == 0 and hasattr(memory_obj.metadata, "old_positions"):
+                                buf_start = req_buf_start + chunk_start
+                                buf_end = req_buf_start + chunk_end
+                                old_positions_full[buf_start:buf_end] = (
+                                    memory_obj.metadata.old_positions
+                                )
+
+            elif layer_id == self.num_layers:
+                yield        
+        yield
+
+    @_lmcache_nvtx_annotate
+    def batch_to_gpu_multi_request_v5(
+        self,
+        all_starts: List[List[int]],
+        all_ends: List[List[int]],
+        all_slot_mappings: torch.Tensor,
+        **kwargs
+    ):
+        # ========== Initialization ==========
+        self.initialize_kvcaches_ptr(**kwargs)
+        assert self.kvcaches is not None, (
+            "kvcaches should be provided in kwargs or initialized beforehand."
+        )
+        
+        if self.fused_rotary_emb is None:
+            self.lmc_model = LMCBlenderBuilder.get(ENGINE_NAME).layerwise_model
+            self.fused_rotary_emb = self.lmc_model.fused_rotary_emb
+        
+        self._lazy_initialize_buffer(self.kvcaches)
+        
+        # ========== Calculate buffer offsets for each request ==========
+        # Use parallel lists for efficient access
+        num_requests = len(all_starts)
+        buffer_starts = []
+        buffer_ends = []
+        slot_mappings = []
+        num_tokens_list = []
+        all_gap_positions = []
+        new_positions_list = []
+        global_buffer_offset = 0
+        
+        for req_idx in range(num_requests):
+            starts = all_starts[req_idx]
+            ends = all_ends[req_idx]
+            
+            if not starts:  # Empty request (no cache hits)
+                buffer_starts.append(global_buffer_offset)
+                buffer_ends.append(global_buffer_offset)
+                num_tokens_list.append(0)
+                continue
+            
+            req_start = starts[0]
+            req_end = ends[-1]
+            num_tokens = req_end - req_start
+            
+            buffer_starts.append(global_buffer_offset)
+            buffer_ends.append(global_buffer_offset + num_tokens)
+            num_tokens_list.append(num_tokens)
+                
+            gap_mask = torch.ones(num_tokens, dtype=torch.bool, device=self.kvcaches[0].device)
+            for start, end in zip(starts, ends):
+                gap_mask[start - req_start : end - req_start] = False
+            gap_positions = torch.where(gap_mask)[0]
+            if gap_positions.numel() > 0:
+                all_gap_positions.append(gap_positions + global_buffer_offset)
+            
+            # Prepare positions for this request
+            req_positions = torch.arange(
+                req_start,
+                req_end,
+                dtype=torch.int64,
+                device=self.kvcaches[0].device
+            )
+            new_positions_list.append(req_positions)
+
+            global_buffer_offset += num_tokens
+
+        if global_buffer_offset == 0:
+            for _ in range(self.num_layers + 2):
+                yield
+            return
+        
+        all_gap_positions_tensor = torch.cat(all_gap_positions, dim=0) if len(all_gap_positions) > 0 else None
+        new_positions_full = torch.cat(new_positions_list, dim=0)
+        
+        buffer_shape = self.get_shape(global_buffer_offset)
+        assert self.gpu_buffer_allocator is not None
+        
+        # compute_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+        #     buffer_shape, self.dtype, MemoryFormat.KV_2TD
+        # )
+        # load_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+        #     buffer_shape, self.dtype, MemoryFormat.KV_2TD
+        # )
+        # assert compute_gpu_buffer_obj is not None
+        # assert load_gpu_buffer_obj is not None
+        # assert compute_gpu_buffer_obj.tensor is not None
+        # assert load_gpu_buffer_obj.tensor is not None
+        
+        buffer_objs = [self.gpu_buffer_allocator.allocate(buffer_shape, self.dtype, MemoryFormat.KV_2TD), self.gpu_buffer_allocator.allocate(buffer_shape, self.dtype, MemoryFormat.KV_2TD)]
+        assert buffer_objs[0] is not None
+        assert buffer_objs[1] is not None
+        assert buffer_objs[0].tensor is not None
+        assert buffer_objs[1].tensor is not None
+
+        # ========== Prepare positions ==========
+        old_positions_full = torch.zeros(
+            (global_buffer_offset,),
+            dtype=torch.int64,
+            device=self.kvcaches[0].device
+        )
+
+        compute_stream = torch.cuda.current_stream()
+        phase1_done = [torch.cuda.Event(enable_timing=False), torch.cuda.Event(enable_timing=False)]
+        phase3_done = [torch.cuda.Event(enable_timing=False), torch.cuda.Event(enable_timing=False)]
+
+        # ========== Main loop: process layer by layer ==========
+        mem_obj_pos = []
+        h2d_mem_obj_idx = set()
+        mem_obj_src = {}
+        map_ptr2idx = {}
+
+        for layer_id in range(self.num_layers + 2):
+            # --- Phase 1: Write layer i-2 from buffer to paged memory ---
+            if layer_id > 1:
+                write_layer_id = layer_id - 2
+                lmc_ops.single_layer_kv_transfer(
+                    self.buffer_mapping[write_layer_id].tensor,
+                    self.kvcaches[write_layer_id],
+                    all_slot_mappings,
+                    False,          # direction
+                    False,          # token_major
+                    self.vllm_two_major
+                )
+                del self.buffer_mapping[write_layer_id]
+                phase1_done[write_layer_id % 2].record(compute_stream)
+            
+            # --- Phase 2: Apply RoPE to layer i-1 and set to buffer_mapping ---
+            if layer_id > 0 and layer_id <= self.num_layers:
+                compute_buf = (layer_id - 1) % 2
+                compute_stream.wait_event(phase3_done[compute_buf])
+                compute_gpu_buffer_obj = buffer_objs[compute_buf]
+
+                # with torch.cuda.nvtx.range(f"p2_d2d_{layer_id}"):
+                for idx, src in mem_obj_src.items():
+                    start, end = mem_obj_pos[idx]
+                    src_start, src_end = mem_obj_pos[src]
+                    compute_gpu_buffer_obj.tensor[:, start:end] = compute_gpu_buffer_obj.tensor[:, src_start:src_end]
+                
+                if layer_id == 1 and hasattr(memory_obj.metadata, "old_positions"):
+                    for idx, src in mem_obj_src.items():
+                        start, end = mem_obj_pos[idx]
+                        src_start, src_end = mem_obj_pos[src]
+                        old_positions_full[start:end] = old_positions_full[src_start:src_end]
+                
+                if self.cache_positions:
+                    assert compute_gpu_buffer_obj.tensor is not None
+                    compute_gpu_buffer_obj.tensor[0] = self.fused_rotary_emb(
+                        old_positions_full,
+                        new_positions_full,
+                        compute_gpu_buffer_obj.tensor[0],
+                    )
+                
+                if all_gap_positions_tensor is not None:
+                    compute_gpu_buffer_obj.tensor[:, all_gap_positions_tensor] = 0.0
+                
+                self.buffer_mapping[layer_id - 1] = compute_gpu_buffer_obj
+            
+            # --- Phase 3: Load layer i from CPU to GPU buffer ---
+            if layer_id == 0:
+                memory_objs_layer = yield
+                load_gpu_buffer_obj = buffer_objs[0]
+                with torch.cuda.stream(self.load_stream):
+                    mem_obj_idx = 0
+                    for req_idx in range(num_requests):
+                        if num_tokens_list[req_idx] == 0:
+                            continue
+
+                        num_chunks = len(all_starts[req_idx])                        
+                        for chunk_idx in range(num_chunks):
+                            memory_obj = memory_objs_layer[mem_obj_idx]
+                            
+                            start = all_starts[req_idx][chunk_idx]
+                            end = all_ends[req_idx][chunk_idx]
+                            buf_start = buffer_starts[req_idx] + (start - all_starts[req_idx][0])
+                            buf_end = buffer_starts[req_idx] + (end - all_starts[req_idx][0])
+
+                            mem_obj_ptr = memory_obj.tensor.data_ptr()
+                            if mem_obj_ptr not in map_ptr2idx:
+                                map_ptr2idx[mem_obj_ptr] = mem_obj_idx
+                                h2d_mem_obj_idx.add(mem_obj_idx)
+                                load_gpu_buffer_obj.tensor[:, buf_start:buf_end].copy_(
+                                    memory_obj.tensor, non_blocking=True
+                                )
+                                if hasattr(memory_obj.metadata, "old_positions"):
+                                    old_positions_full[buf_start:buf_end] = (
+                                        memory_obj.metadata.old_positions
+                                    )
+                            else:
+                                mem_obj_src[mem_obj_idx] = map_ptr2idx[mem_obj_ptr]
+                            
+                            mem_obj_pos.append((buf_start, buf_end))
+                            mem_obj_idx += 1
+                    assert mem_obj_idx == len(mem_obj_pos)
+                    phase3_done[0].record(self.load_stream)
+            elif layer_id < self.num_layers:
+                memory_objs_layer = yield
+                load_buf = layer_id % 2
+                load_gpu_buffer_obj = buffer_objs[load_buf]
+                with torch.cuda.stream(self.load_stream):
+                    if layer_id > 1:
+                        self.load_stream.wait_event(phase1_done[load_buf])
+                    
+                    mem_obj_idx = 0
+                    for req_idx in range(num_requests):
+                        if num_tokens_list[req_idx] == 0:
+                            continue
+                        
+                        num_chunks = len(all_starts[req_idx])
+                        
+                        for chunk_idx in range(num_chunks):
+                            memory_obj = memory_objs_layer[mem_obj_idx]
+                            start = all_starts[req_idx][chunk_idx]
+                            end = all_ends[req_idx][chunk_idx]
+
+                            buf_start = buffer_starts[req_idx] + (start - all_starts[req_idx][0])
+                            buf_end = buffer_starts[req_idx] + (end - all_starts[req_idx][0])
+
+                            if mem_obj_idx in h2d_mem_obj_idx:
+                                load_gpu_buffer_obj.tensor[:, buf_start:buf_end].copy_(
+                                    memory_obj.tensor, non_blocking=True
+                                )
+                            mem_obj_idx += 1
+
+                    phase3_done[load_buf].record(self.load_stream)
+
+            elif layer_id == self.num_layers:
+                yield
+
+        # ========== Cleanup ==========
+        buffer_objs[0].ref_count_down()
+        buffer_objs[1].ref_count_down()
+        
+        assert len(self.buffer_mapping) == 0
+        yield
+
+    @_lmcache_nvtx_annotate
+    def batch_to_gpu_multi_request_v6(
+        self,
+        all_starts: List[List[int]],
+        all_ends: List[List[int]],
+        all_slot_mappings: torch.Tensor,
+        **kwargs
+    ):
+        self.initialize_kvcaches_ptr(**kwargs)
+        assert self.kvcaches is not None, (
+            "kvcaches should be provided in kwargs or initialized beforehand."
+        )
+        
+        if self.fused_rotary_emb is None:
+            self.lmc_model = LMCBlenderBuilder.get(ENGINE_NAME).layerwise_model
+            self.fused_rotary_emb = self.lmc_model.fused_rotary_emb
+        
+        self._lazy_initialize_buffer(self.kvcaches)
+        
+        # ========== Calculate buffer offsets for each request ==========
+        # Use parallel lists for efficient access
+        num_requests = len(all_starts)
+        buffer_starts = []
+        buffer_ends = []
+        slot_mappings = []
+        num_tokens_list = []
+        all_gap_positions = []
+        new_positions_list = []
+        global_buffer_offset = 0
+        
+        for req_idx in range(num_requests):
+            starts = all_starts[req_idx]
+            ends = all_ends[req_idx]
+            
+            if not starts:  # Empty request (no cache hits)
+                buffer_starts.append(global_buffer_offset)
+                buffer_ends.append(global_buffer_offset)
+                num_tokens_list.append(0)
+                continue
+            
+            req_start = starts[0]
+            req_end = ends[-1]
+            num_tokens = req_end - req_start
+            
+            buffer_starts.append(global_buffer_offset)
+            buffer_ends.append(global_buffer_offset + num_tokens)
+            num_tokens_list.append(num_tokens)
+                
+            gap_mask = torch.ones(num_tokens, dtype=torch.bool, device=self.kvcaches[0].device)
+            for start, end in zip(starts, ends):
+                gap_mask[start - req_start : end - req_start] = False
+            gap_positions = torch.where(gap_mask)[0]
+            if gap_positions.numel() > 0:
+                all_gap_positions.append(gap_positions + global_buffer_offset)
+            
+            # Prepare positions for this request
+            req_positions = torch.arange(
+                req_start,
+                req_end,
+                dtype=torch.int64,
+                device=self.kvcaches[0].device
+            )
+            new_positions_list.append(req_positions)
+
+            global_buffer_offset += num_tokens
+
+        if global_buffer_offset == 0:
+            for _ in range(self.num_layers + 2):
+                yield
+            return
+        
+        all_gap_positions_tensor = torch.cat(all_gap_positions, dim=0) if len(all_gap_positions) > 0 else None
+        new_positions_full = torch.cat(new_positions_list, dim=0)
+        
+        buffer_shape = self.get_shape(global_buffer_offset)
+        assert self.gpu_buffer_allocator is not None
+        
+        # compute_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+        #     buffer_shape, self.dtype, MemoryFormat.KV_2TD
+        # )
+        # load_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+        #     buffer_shape, self.dtype, MemoryFormat.KV_2TD
+        # )
+        # assert compute_gpu_buffer_obj is not None
+        # assert load_gpu_buffer_obj is not None
+        # assert compute_gpu_buffer_obj.tensor is not None
+        # assert load_gpu_buffer_obj.tensor is not None
+        
+        buffer_objs = [self.gpu_buffer_allocator.allocate(buffer_shape, self.dtype, MemoryFormat.KV_2TD), self.gpu_buffer_allocator.allocate(buffer_shape, self.dtype, MemoryFormat.KV_2TD)]
+        assert buffer_objs[0] is not None
+        assert buffer_objs[1] is not None
+        assert buffer_objs[0].tensor is not None
+        assert buffer_objs[1].tensor is not None
+
+        # ========== Prepare positions ==========
+        old_positions_full = torch.zeros(
+            (global_buffer_offset,),
+            dtype=torch.int64,
+            device=self.kvcaches[0].device
+        )
+
+        compute_stream = torch.cuda.current_stream()
+        phase1_done = [torch.cuda.Event(enable_timing=False), torch.cuda.Event(enable_timing=False)]
+        phase3_done = [torch.cuda.Event(enable_timing=False), torch.cuda.Event(enable_timing=False)]
+
+        # ========== Main loop: process layer by layer ==========
+        mem_obj_pos = []
+        h2d_mem_obj_idx = set()
+        mem_obj_src = {}
+        map_ptr2idx = {}
+
+        memory_objs_layer = yield
+        load_gpu_buffer_obj = buffer_objs[0]
+        with torch.cuda.stream(self.load_stream):
+            mem_obj_idx = 0
+            for req_idx in range(num_requests):
+                if num_tokens_list[req_idx] == 0:
+                    continue
+
+                num_chunks = len(all_starts[req_idx])                        
+                for chunk_idx in range(num_chunks):
+                    memory_obj = memory_objs_layer[mem_obj_idx]
+                    
+                    start = all_starts[req_idx][chunk_idx]
+                    end = all_ends[req_idx][chunk_idx]
+                    buf_start = buffer_starts[req_idx] + (start - all_starts[req_idx][0])
+                    buf_end = buffer_starts[req_idx] + (end - all_starts[req_idx][0])
+
+                    mem_obj_ptr = memory_obj.tensor.data_ptr()
+                    if mem_obj_ptr not in map_ptr2idx:
+                        map_ptr2idx[mem_obj_ptr] = mem_obj_idx
+                        h2d_mem_obj_idx.add(mem_obj_idx)
+                        load_gpu_buffer_obj.tensor[:, buf_start:buf_end].copy_(
+                            memory_obj.tensor, non_blocking=True
+                        )
+                        if hasattr(memory_obj.metadata, "old_positions"):
+                            old_positions_full[buf_start:buf_end] = (
+                                memory_obj.metadata.old_positions
+                            )
+                    else:
+                        mem_obj_src[mem_obj_idx] = map_ptr2idx[mem_obj_ptr]
+                    
+                    mem_obj_pos.append((buf_start, buf_end))
+                    mem_obj_idx += 1
+            assert mem_obj_idx == len(mem_obj_pos)
+            phase3_done[0].record(self.load_stream)
+
+        for layer_id in range(1, self.num_layers + 2):
+            # --- Phase 1: Write layer i-2 from buffer to paged memory ---
+            if layer_id > 1:
+                write_layer_id = layer_id - 2
+                lmc_ops.single_layer_kv_transfer(
+                    self.buffer_mapping[write_layer_id].tensor,
+                    self.kvcaches[write_layer_id],
+                    all_slot_mappings,
+                    False,          # direction
+                    False,          # token_major
+                    self.vllm_two_major
+                )
+                del self.buffer_mapping[write_layer_id]
+                phase1_done[write_layer_id % 2].record(compute_stream)
+
+            # --- Phase 3: Load layer i from CPU to GPU buffer ---
+            if layer_id < self.num_layers:
+                memory_objs_layer = yield
+                load_buf = layer_id % 2
+                load_gpu_buffer_obj = buffer_objs[load_buf]
+                with torch.cuda.stream(self.load_stream):
+                    if layer_id > 1:
+                        self.load_stream.wait_event(phase1_done[load_buf])
+                    
+                    mem_obj_idx = 0
+                    for req_idx in range(num_requests):
+                        if num_tokens_list[req_idx] == 0:
+                            continue
+                        
+                        num_chunks = len(all_starts[req_idx])
+                        
+                        for chunk_idx in range(num_chunks):
+                            memory_obj = memory_objs_layer[mem_obj_idx]
+                            start = all_starts[req_idx][chunk_idx]
+                            end = all_ends[req_idx][chunk_idx]
+
+                            buf_start = buffer_starts[req_idx] + (start - all_starts[req_idx][0])
+                            buf_end = buffer_starts[req_idx] + (end - all_starts[req_idx][0])
+
+                            if mem_obj_idx in h2d_mem_obj_idx:
+                                load_gpu_buffer_obj.tensor[:, buf_start:buf_end].copy_(
+                                    memory_obj.tensor, non_blocking=True
+                                )
+                            mem_obj_idx += 1
+
+                    phase3_done[load_buf].record(self.load_stream)
+            elif layer_id == self.num_layers:
+                yield
+            
+            # --- Phase 2: Apply RoPE to layer i-1 and set to buffer_mapping ---
+            if layer_id <= self.num_layers:
+                compute_buf = (layer_id - 1) % 2
+                compute_stream.wait_event(phase3_done[compute_buf])
+                compute_gpu_buffer_obj = buffer_objs[compute_buf]
+
+                # with torch.cuda.nvtx.range(f"p2_d2d_{layer_id}"):
+                for idx, src in mem_obj_src.items():
+                    start, end = mem_obj_pos[idx]
+                    src_start, src_end = mem_obj_pos[src]
+                    compute_gpu_buffer_obj.tensor[:, start:end] = compute_gpu_buffer_obj.tensor[:, src_start:src_end]
+                
+                if layer_id == 1 and hasattr(memory_obj.metadata, "old_positions"):
+                    for idx, src in mem_obj_src.items():
+                        start, end = mem_obj_pos[idx]
+                        src_start, src_end = mem_obj_pos[src]
+                        old_positions_full[start:end] = old_positions_full[src_start:src_end]
+
+                if self.cache_positions:
+                    assert compute_gpu_buffer_obj.tensor is not None
+                    compute_gpu_buffer_obj.tensor[0] = self.fused_rotary_emb(
+                        old_positions_full,
+                        new_positions_full,
+                        compute_gpu_buffer_obj.tensor[0],
+                    )
+                
+                if all_gap_positions_tensor is not None:
+                    compute_gpu_buffer_obj.tensor[:, all_gap_positions_tensor] = 0.0
+                self.buffer_mapping[layer_id - 1] = compute_gpu_buffer_obj
+            
+        # ========== Cleanup ==========
+        buffer_objs[0].ref_count_down()
+        buffer_objs[1].ref_count_down()
+        
+        assert len(self.buffer_mapping) == 0
+        yield
+
+# all_strats[req_idx][chunk_idx] 第req_idx个请求的第chunk_idx个chunk在request中的起始位置
+
+
+class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
+    """ """
+
+    def __init__(
+        self,
+        hidden_dim_size: int,
+        num_layers: int,
+        use_gpu: bool = False,
+        **kwargs,
+    ):
+        self.hidden_dim_size = hidden_dim_size
+        self.num_layers = num_layers
+        self.use_gpu = use_gpu
+
+        self.gpu_buffer_allocator = None
+
+        assert "chunk_size" in kwargs, (
+            "chunk_size should be provided to create a GPU buffer."
+        )
+        assert "dtype" in kwargs, "dtype should be provided to create a GPU buffer."
+        assert "device" in kwargs, "device should be provided to create a GPU buffer."
+
+        self.dtype = kwargs["dtype"]
+        self.device = kwargs["device"]
+
+        self.kvcaches: Optional[List[torch.Tensor]] = None
+
+        # All sizes are in bytes
+        self.element_size = torch.tensor([], dtype=self.dtype).element_size()
+
+        self.load_stream = torch.cuda.Stream()
+        self.store_stream = torch.cuda.Stream()
+
+    def _lazy_initialize_buffer(self, kv_caches):
+        """
+        Lazily initialize the GPU buffer allocator if it is not initialized yet.
+        Currently, we use the `kv_caches` (kv cache pointer) to determine
+        the gpu buffer size in gpu connector.
+        Also, the first request might be a bit slower due to buffer creation.
+        """
+        if self.use_gpu and self.gpu_buffer_allocator is None:
+            logger.info("Lazily initializing GPU buffer.")
+            # NOTE (Jiayi): We use the first layer to determine the gpu buffer size.
+            # NOTE (Jiayi): Using the exact number of tokens in the first layer
+            # is okay since fragmentation shouldn't exist in the `gpu_buffer_allocator`
+            # in layerwise mode.
+
+            # flash attention: [num_layers, 2, num_blocks, block_size,
+            # num_heads, head_size]
+            # flash infer: [num_layers, num_blocks, 2, block_size, num_heads, head_size]
+            assert kv_caches[0].shape[0] == 2 or kv_caches[0].shape[1] == 2, (
+                "The kv_caches should have shape [num_layers, 2, num_blocks, "
+                "block_size, num_heads, head_size] or "
+                "[num_layers, num_blocks, 2, block_size, num_heads, head_size]"
+            )
+
+            self.vllm_two_major = kv_caches[0].shape[0] == 2
+
+            if self.vllm_two_major:
+                k_cache_shape_per_layer = kv_caches[0][0].shape
+            else:
+                k_cache_shape_per_layer = kv_caches[0][:, 0].shape
+            max_tokens = k_cache_shape_per_layer[0] * k_cache_shape_per_layer[1]
+
+            logger.info(f"Lazily initializing GPU buffer (max tokens={max_tokens}).")
+            num_elements = k_cache_shape_per_layer.numel() * 2
+            gpu_buffer_size = num_elements * self.element_size
+            self.gpu_buffer_allocator = GPUMemoryAllocator(
+                gpu_buffer_size, device=self.device
+            )
+
+    def to_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
+        """ """
+
+        raise NotImplementedError
+
+    def from_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
+        """ """
+
+        raise NotImplementedError
+
+    @_lmcache_nvtx_annotate
+    def batched_to_gpu(self, starts: List[int], ends: List[int], **kwargs):
+        """
+        This function is a generator that moves the KV cache from the memory
+        objects to paged GPU memory. The first iteration will prepare some
+        related metadata. In each of the following iterations, it will first
+        wait until the loading of the previous layer finish, and then load
+        one layer of KV cache from the memory objects -> GPU buffer ->
+        paged GPU memory. The last iteration simply waits for the last layer
+        to finish.
+        In total, this the generator will yield num_layers + 2 times.
+
+        :param starts: The starting indices of the KV cache in the corresponding
+            token sequence.
+
+        :param ends: The ending indices of the KV cache in the corresponding
+            token sequence.
+
+        :raises ValueError: If 'slot_mapping' is not provided in kwargs.
+        """
+
+        self.initialize_kvcaches_ptr(**kwargs)
+        assert self.kvcaches is not None, (
+            "kvcaches should be provided in kwargs or initialized beforehand."
+        )
+
+        if "slot_mapping" not in kwargs:
+            raise ValueError("'slot_mapping' should be provided in kwargs.")
+
+        if "sync" not in kwargs:
+            raise ValueError("'sync' should be provided in kwargs.")
+
+        slot_mapping: torch.Tensor = kwargs["slot_mapping"]
+        sync: bool = kwargs["sync"]
+
+        self._lazy_initialize_buffer(self.kvcaches)
+
+        slot_mapping_chunks = []
+        for start, end in zip(starts, ends, strict=False):
+            slot_mapping_chunks.append(slot_mapping[start:end])
+
+        # TODO(Jiayi): Optimize away this `cat`
+        slot_mapping_full = torch.cat(slot_mapping_chunks, dim=0)
+
+        num_tokens = len(slot_mapping_full)
+
+        if self.use_gpu:
+            buffer_shape = self.get_shape(num_tokens)
+            assert self.gpu_buffer_allocator is not None
+            tmp_gpu_buffer_obj: Optional[MemoryObj] = (
+                self.gpu_buffer_allocator.allocate(
+                    buffer_shape, self.dtype, MemoryFormat.KV_T2D
+                )
+            )
+            assert tmp_gpu_buffer_obj is not None, (
+                "Failed to allocate GPU buffer in GPUConnector"
+            )
+            assert tmp_gpu_buffer_obj.tensor is not None
+
+        offset = starts[0]
+        current_stream = torch.cuda.current_stream()
+
+        for layer_id in range(self.num_layers):
+            memory_objs_layer = yield
+            if sync:
+                current_stream.wait_stream(self.load_stream)
+            if layer_id > 0:
+                logger.debug(f"Finished loading layer {layer_id - 1}")
+
+            # memobj -> gpu_buffer -> kvcaches
+            with torch.cuda.stream(self.load_stream):
+                for start, end, memory_obj in zip(
+                    starts, ends, memory_objs_layer, strict=False
+                ):
+                    assert memory_obj.metadata.fmt == MemoryFormat.KV_T2D
+                    if self.use_gpu:
+                        tmp_gpu_buffer_obj.tensor[start - offset : end - offset].copy_(
+                            memory_obj.tensor, non_blocking=True
+                        )
+                    else:
+                        lmc_ops.single_layer_kv_transfer(
+                            memory_obj.tensor,
+                            self.kvcaches[layer_id],
+                            slot_mapping_full,
+                            False,
+                            True,
+                            self.vllm_two_major,
+                        )
+
+                if self.use_gpu:
+                    lmc_ops.single_layer_kv_transfer(
+                        tmp_gpu_buffer_obj.tensor,
+                        self.kvcaches[layer_id],
+                        slot_mapping_full,
+                        False,
+                        True,
+                        self.vllm_two_major,
+                    )
+        yield
+
+        # synchronize the last layer
+        if sync:
+            current_stream.wait_stream(self.load_stream)
+
+        # free the buffer memory
+        assert tmp_gpu_buffer_obj is not None
+        tmp_gpu_buffer_obj.ref_count_down()
+
+        logger.debug(f"Finished loading layer {layer_id}")
+        yield
+
+    @_lmcache_nvtx_annotate
+    def batched_from_gpu(
+        self,
+        memory_objs: Union[List[List[MemoryObj]]],
+        starts: List[int],
+        ends: List[int],
+        **kwargs,
+    ):
+        """
+        This function is a generator that moves the KV cache from the paged GPU
+        memory to the memory objects. The first iteration will prepare some
+        related metadata and initiate the transfer in the first layer. In each
+        of the following iterations, it will first wait until the storing of
+        previous layer finishes, and then initiate string the KV cache of the
+        current layer one. The storing process of the KV cache is paged GPU
+        memory -> GPU buffer -> memory objects. The last iteration simply waits
+        for the last layer to finish.
+        In total, this the generator will yield num_layers + 1 times.
+
+        :param memory_objs: The memory objects to store the KV cache. The first
+            dimension is the number of layers, and the second dimension is the
+            number of memory objects (i.e., number of chunks) for each layer.
+
+        :param starts: The starting indices of the KV cache in the corresponding
+            token sequence.
+
+        :param ends: The ending indices of the KV cache in the corresponding
+            token sequence.
+
+        :raises ValueError: If 'slot_mapping' is not provided in kwargs.
+        """
+
+        self.initialize_kvcaches_ptr(**kwargs)
+        assert self.kvcaches is not None, (
+            "kvcaches should be provided in kwargs or initialized beforehand."
+        )
+
+        if "slot_mapping" not in kwargs:
+            raise ValueError("'slot_mapping' should be provided in kwargs.")
+
+        if "sync" not in kwargs:
+            raise ValueError("'sync' should be provided in kwargs.")
+
+        slot_mapping: torch.Tensor = kwargs["slot_mapping"]
+        sync: bool = kwargs["sync"]
+
+        self._lazy_initialize_buffer(self.kvcaches)
+
+        slot_mapping_chunks = []
+        for start, end in zip(starts, ends, strict=False):
+            slot_mapping_chunks.append(slot_mapping[start:end])
+
+        slot_mapping_full = torch.cat(slot_mapping_chunks, dim=0)
+
+        num_tokens = len(slot_mapping_full)
+
+        if self.use_gpu:
+            buffer_shape = self.get_shape(num_tokens)
+            assert self.gpu_buffer_allocator is not None
+            tmp_gpu_buffer_obj: Optional[MemoryObj] = (
+                self.gpu_buffer_allocator.allocate(
+                    buffer_shape, self.dtype, MemoryFormat.KV_T2D
+                )
+            )
+            assert tmp_gpu_buffer_obj is not None, (
+                "Failed to allocate GPU buffer in GPUConnector"
+            )
+            assert tmp_gpu_buffer_obj.tensor is not None
+
+        offset = starts[0]
+        current_stream = torch.cuda.current_stream()
+
+        for layer_id in range(self.num_layers):
+            memory_objs_layer = memory_objs[layer_id]
+            # kvcaches -> gpu_buffer -> memobj
+            with torch.cuda.stream(self.store_stream):
+                self.store_stream.wait_stream(current_stream)
+                if self.use_gpu:
+                    lmc_ops.single_layer_kv_transfer(
+                        tmp_gpu_buffer_obj.tensor,
+                        self.kvcaches[layer_id],
+                        slot_mapping_full,
+                        True,
+                        True,
+                        self.vllm_two_major,
+                    )
+                for start, end, memory_obj in zip(
+                    starts, ends, memory_objs_layer, strict=False
+                ):
+                    assert memory_obj.tensor is not None
+                    if self.use_gpu:
+                        memory_obj.tensor.copy_(
+                            tmp_gpu_buffer_obj.tensor[start - offset : end - offset],
+                            non_blocking=True,
+                        )
+                    else:
+                        lmc_ops.single_layer_kv_transfer(
+                            memory_obj.tensor,
+                            self.kvcaches[layer_id],
+                            slot_mapping[start:end],
+                            True,
+                            True,
+                            self.vllm_two_major,
+                        )
+
+            yield
+            if sync:
+                self.store_stream.synchronize()
+            logger.debug(f"Finished offloading layer {layer_id}")
+
+        # free the buffer memory
+        assert tmp_gpu_buffer_obj is not None
+        tmp_gpu_buffer_obj.ref_count_down()
+        yield
+
+    def get_shape(self, num_tokens: int) -> torch.Size:
+        return torch.Size([num_tokens, 2, self.hidden_dim_size])
+
+
+class SGLangGPUConnector(GPUConnectorInterface):
+    """
+    The GPU KV cache should be a list of tensors, one for each layer,
+    with separate key and value pointers.
+    More specifically, we have:
+    - kvcaches: Tuple[List[Tensor], List[Tensor]]
+      - The first element is a list of key tensors, one per layer.
+      - The second element is a list of value tensors, one per layer.
+    - Each tensor: [page_buffer_size, head_num, head_size]
+
+    The connector manages the transfer of KV cache data between CPU and GPU
+    memory for SGLang using pointer arrays for efficient access.
+    It will produce/consume memory objects with KV_2LTD format.
+    """
+
+    def __init__(
+        self, hidden_dim_size: int, num_layers: int, use_gpu: bool = False, **kwargs
+    ):
+        self.hidden_dim_size = hidden_dim_size
+        self.num_layers = num_layers
+
+        self.kv_cache_pointers_on_gpu: dict[int, torch.Tensor] = {}
+        self.page_buffer_size = 0
+
+        self.gpu_buffer: Optional[torch.Tensor] = None
+        self.use_mla = "use_mla" in kwargs and kwargs["use_mla"]
+
+        self.num_kv_cache = num_layers if self.use_mla else num_layers * 2
+        self.kv_cache_pointers = torch.empty(
+            self.num_kv_cache, dtype=torch.int64, device="cpu"
+        )
+
+        if use_gpu:
+            assert "chunk_size" in kwargs, (
+                "chunk_size should be provided to create a GPU buffer."
+            )
+            assert "device" in kwargs, (
+                "device should be provided to create a GPU buffer."
+            )
+            shape = self.get_shape(kwargs["chunk_size"])
+            self.gpu_buffer = torch.empty(
+                shape, dtype=kwargs["dtype"], device=kwargs["device"]
+            )
+            logger.info(f"GPU buffer: {self.gpu_buffer.shape}")
+
+    def _initialize_pointers(self, kv_caches: List[torch.Tensor]) -> torch.Tensor:
+        assert len(kv_caches) == self.num_kv_cache
+
+        self.kv_cache_pointers.numpy()[:] = [t.data_ptr() for t in kv_caches]
+        device = kv_caches[0].device
+        assert device.type == "cuda", "The device should be CUDA."
+        idx = device.index
+        if idx not in self.kv_cache_pointers_on_gpu:
+            self.kv_cache_pointers_on_gpu[idx] = torch.empty(
+                self.num_kv_cache, dtype=torch.int64, device=device
+            )
+        self.kv_cache_pointers_on_gpu[idx].copy_(self.kv_cache_pointers)
+
+        # sglang MLA kv_caches[0].shape: [num_pages * page_size, 1, head_size]
+        # sglang MHA kv_caches[0].shape: [num_pages * page_size, num_heads, head_size]
+        self.page_buffer_size = kv_caches[0].shape[0]
+        return self.kv_cache_pointers_on_gpu[idx]
+
+    @_lmcache_nvtx_annotate
+    def to_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
+        """Expect a kwarg 'kvcaches' which is a nested tuple of K and V tensors.
+        The kvcaches should correspond to the "WHOLE token sequence".
+
+        Note:
+          1. This function expects the 'slot_mapping' is a "partial slot mapping"
+             where its length is the same as the uncached token sequence.
+          2. In the case that there is prefix caching, slot_mapping will starts
+             with -1s until the end of the matched prefix. The start and end
+             should NEVER overlap with the prefix caching (which means the
+             underlying CUDA kernel will never see -1 in slot_mapping)
+
+
+        :raises ValueError: If 'kvcaches' is not provided in kwargs.
+        :raises AssertionError: If the memory object does not have a tensor.
+        :raises ValueError: If 'slot_mapping' is not provided in kwargs.
+        """
+        assert memory_obj.tensor is not None
+
+        if self.use_mla:
+            if memory_obj.metadata.fmt != MemoryFormat.KV_MLA_FMT:
+                raise ValueError(
+                    "The memory object should be in KV_MLA_FMT format in"
+                    f" order to be processed by {self.__class__.__name__}"
+                )
+        else:
+            if memory_obj.metadata.fmt != MemoryFormat.KV_2LTD:
+                raise ValueError(
+                    "The memory object should be in KV_2LTD format in"
+                    f" order to be processed by {self.__class__.__name__}"
+                )
+
+        if "kvcaches" not in kwargs:
+            raise ValueError("'kvcaches' should be provided in kwargs.")
+
+        if "slot_mapping" not in kwargs:
+            raise ValueError("'slot_mapping' should be provided in kwargs.")
+
+        offset = kwargs.get("offset", 0)
+
+        kvcaches: List[torch.Tensor] = kwargs["kvcaches"]
+        slot_mapping: torch.Tensor = kwargs["slot_mapping"]
+
+        kv_cache_pointers = self._initialize_pointers(kvcaches)
+        lmc_ops.multi_layer_kv_transfer_unilateral(
+            memory_obj.tensor,
+            kv_cache_pointers,
+            slot_mapping[start - offset : end - offset],
+            kvcaches[0][0].device,
+            self.page_buffer_size,
+            False,
+            self.use_mla,
+        )
+
+    @_lmcache_nvtx_annotate
+    def from_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
+        """Expect a kwarg 'kvcaches' which is a nested tuple of K and V tensors.
+        The kvcaches should correspond to the "WHOLE token sequence".
+
+        Will set the memory_obj.metadata.fmt to MemoryFormat.KV_2LTD.
+
+        Note:
+          1. This function expects the 'slot_mapping' is a "partial slot mapping"
+             where its length is the same as the uncached token sequence.
+          2. In the case that there is prefix caching, slot_mapping will starts
+             with -1s until the end of the matched prefix. The start and end
+             should NEVER overlap with the prefix caching (which means the
+             underlying CUDA kernel will never see -1 in slot_mapping)
+
+        :raises ValueError: If 'kvcaches' is not provided in kwargs,
+        :raises AssertionError: If the memory object does not have a tensor.
+        :raises ValueError: If 'slot_mapping' is not provided in kwargs.
+        """
+        assert memory_obj.tensor is not None
+
+        if "kvcaches" not in kwargs:
+            raise ValueError("'kvcaches' should be provided in kwargs.")
+
+        if "slot_mapping" not in kwargs:
+            raise ValueError("'slot_mapping' should be provided in kwargs.")
+
+        kvcaches: List[torch.Tensor] = kwargs["kvcaches"]
+        slot_mapping: torch.Tensor = kwargs["slot_mapping"]
+
+        kv_cache_pointers = self._initialize_pointers(kvcaches)
+
+        if self.gpu_buffer is None or end - start != self.gpu_buffer.shape[2]:
+            lmc_ops.multi_layer_kv_transfer_unilateral(
+                memory_obj.tensor,
+                kv_cache_pointers,
+                slot_mapping[start:end],
+                kvcaches[0][0].device,
+                self.page_buffer_size,
+                True,
+                self.use_mla,
+            )
+        else:
+            # kvcaches -> gpu_buffer -> memobj
+            assert self.gpu_buffer.device == kvcaches[0][0].device
+            tmp_gpu_buffer = self.gpu_buffer[:, :, : end - start, :]
+            lmc_ops.multi_layer_kv_transfer_unilateral(
+                tmp_gpu_buffer,
+                kv_cache_pointers,
+                slot_mapping[start:end],
+                kvcaches[0][0].device,
+                self.page_buffer_size,
+                True,
+                self.use_mla,
+            )
+            memory_obj.tensor.copy_(tmp_gpu_buffer, non_blocking=True)
+
+        if not memory_obj.tensor.is_cuda:
+            # Force a synchronize if the target buffer is NOT CUDA device
+            # NOTE: for better performance, we may not want to sync for every
+            # memory object
+            torch.cuda.synchronize()
+
+        if self.use_mla:
+            memory_obj.metadata.fmt = MemoryFormat.KV_MLA_FMT
+
+    def get_shape(self, num_tokens: int) -> torch.Size:
+        return torch.Size([2, self.num_layers, num_tokens, self.hidden_dim_size])
+
+    # TODO(Jiayi): need to optimize to enable real batching
+    def batched_to_gpu(self, memory_objs, starts, ends, **kwargs):
+        for memory_obj, start, end in zip(memory_objs, starts, ends, strict=False):
+            self.to_gpu(memory_obj, start, end, **kwargs)
+
+    # TODO(Yuwei): need to optimize to enable real batching
+    def batched_from_gpu(self, memory_objs, starts, ends, **kwargs):
+        for memory_obj, start, end in zip(memory_objs, starts, ends, strict=False):
+            self.from_gpu(memory_obj, start, end, **kwargs)
+
+
+class SGLangLayerwiseGPUConnector(GPUConnectorInterface):
+    """
+    The GPU KV cache should be a list of tensors, one for each layer,
+    with separate key and value pointers.
+    More specifically, we have:
+    - kvcaches: Tuple[List[Tensor], List[Tensor]]
+      - The first element is a list of key tensors, one per layer.
+      - The second element is a list of value tensors, one per layer.
+    - Each tensor: [page_buffer_size, head_num, head_size]
+
+    The connector manages the transfer of KV cache data between CPU and GPU
+    memory for SGLang using pointer arrays for efficient access.
+    It will produce/consume memory objects with KV_2LTD format.
+    """
+
+    def __init__(
+        self, hidden_dim_size: int, num_layers: int, use_gpu: bool = False, **kwargs
+    ):
+        assert "dtype" in kwargs, "dtype should be provided to create a GPU buffer."
+        self.dtype = kwargs["dtype"]
+        assert "device" in kwargs, "device should be provided to create a GPU buffer."
+        self.device = kwargs["device"]
+
+        self.hidden_dim_size = hidden_dim_size
+        self.num_layers = num_layers
+
+        self.kv_cache_pointers_on_gpu: dict[int, torch.Tensor] = {}
+        self.page_buffer_size = 0
+
+        self.gpu_buffer: Optional[torch.Tensor] = None
+        self.use_mla = "use_mla" in kwargs and kwargs["use_mla"]
+
+        self.num_kv_cache = num_layers if self.use_mla else num_layers * 2
+        self.element_size = torch.tensor([], dtype=self.dtype).element_size()
+        self.kv_cache_pointers = torch.empty(
+            self.num_kv_cache, dtype=torch.int64, device="cpu"
+        )
+        self.use_gpu = use_gpu
+        self.gpu_buffer_allocator: GPUMemoryAllocator
+
+    def _lazy_initialize_buffer(self, kv_caches):
+        """
+        Lazily initialize the GPU buffer allocator if it is not initialized yet.
+        Currently, we use the `kv_caches` (kv cache pointer) to determine
+        the gpu buffer size in gpu connector.
+        Also, the first request might be a bit slower due to buffer creation.
+        """
+        if self.use_gpu and self.gpu_buffer_allocator is None:
+            logger.info("Lazily initializing GPU buffer.")
+            k_cache_shape_per_layer = kv_caches[0][0].shape
+            max_tokens = k_cache_shape_per_layer[0]
+            logger.info(f"Lazily initializing GPU buffer (max tokens={max_tokens}).")
+            num_elements = k_cache_shape_per_layer.numel() * 2
+            gpu_buffer_size = num_elements * self.element_size
+            self.gpu_buffer_allocator = GPUMemoryAllocator(
+                gpu_buffer_size, device=self.device
+            )
+
+    def to_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
+        raise NotImplementedError
+
+    def from_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
+        raise NotImplementedError
+
+    @_lmcache_nvtx_annotate
+    def batched_to_gpu(self, starts: List[int], ends: List[int], **kwargs):
+        """
+        This function is a generator that moves the KV cache from the memory
+        objects to paged GPU memory. The first iteration will prepare some
+        related metadata. In each of the following iterations, it will first
+        wait until the loading of the previous layer finish, and then load
+        one layer of KV cache from the memory objects -> GPU buffer ->
+        paged GPU memory. The last iteration simply waits for the last layer
+        to finish.
+        In total, this the generator will yield num_layers + 2 times.
+
+        :param starts: The starting indices of the KV cache in the corresponding
+            token sequence.
+
+        :param ends: The ending indices of the KV cache in the corresponding
+            token sequence.
+
+        :raises ValueError: If 'slot_mapping' is not provided in kwargs.
+        """
+
+        self.initialize_kvcaches_ptr(**kwargs)
+        assert self.kvcaches is not None, (
+            "kvcaches should be provided in kwargs or initialized beforehand."
+        )
+
+        if "slot_mapping" not in kwargs:
+            raise ValueError("'slot_mapping' should be provided in kwargs.")
+
+        if "sync" not in kwargs:
+            raise ValueError("'sync' should be provided in kwargs.")
+
+        slot_mapping: torch.Tensor = kwargs["slot_mapping"]
+
+        self._lazy_initialize_buffer(self.kvcaches)
+
+        slot_mapping_chunks = []
+        for start, end in zip(starts, ends, strict=False):
+            slot_mapping_chunks.append(slot_mapping[start:end])
+
+        slot_mapping_full = torch.cat(slot_mapping_chunks, dim=0)
+
+        num_tokens = len(slot_mapping_full)
+
+        if self.use_gpu:
+            buffer_shape = self.get_shape(num_tokens)
+            tmp_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+                buffer_shape, self.dtype, MemoryFormat.KV_T2D
+            )
+            assert tmp_gpu_buffer_obj is not None, (
+                "Failed to allocate GPU buffer in GPUConnector"
+            )
+            assert tmp_gpu_buffer_obj.tensor is not None
+
+        offset = starts[0]
+
+        for layer_id in range(self.num_layers):
+            memory_objs_layer = yield
+            if layer_id > 0:
+                logger.debug(f"Finished loading layer {layer_id - 1}")
+
+            # memobj -> gpu_buffer -> kvcaches
+            for start, end, memory_obj in zip(
+                starts, ends, memory_objs_layer, strict=False
+            ):
+                assert memory_obj.metadata.fmt == MemoryFormat.KV_T2D
+                if self.use_gpu:
+                    tmp_gpu_buffer_obj.tensor[start - offset : end - offset].copy_(
+                        memory_obj.tensor, non_blocking=True
+                    )
+                else:
+                    lmc_ops.single_layer_kv_transfer(
+                        memory_obj.tensor,
+                        self.kvcaches[0][layer_id],
+                        self.kvcaches[1][layer_id],
+                        slot_mapping[start:end],
+                        False,
+                        True,
+                    )
+
+            if self.use_gpu:
+                t, h, d = self.kvcaches[0][layer_id].shape
+                lmc_ops.single_layer_kv_transfer(
+                    tmp_gpu_buffer_obj.tensor,
+                    self.kvcaches[0][layer_id].view(t, 1, h, d),
+                    self.kvcaches[1][layer_id].view(t, 1, h, d),
+                    slot_mapping_full,
+                    False,
+                    True,
+                )
+
+        # free the buffer memory
+        if self.use_gpu:
+            tmp_gpu_buffer_obj.ref_count_down()
+
+        logger.debug(f"Finished loading layer {layer_id}")
+        yield
+
+    @_lmcache_nvtx_annotate
+    def batched_from_gpu(
+        self,
+        memory_objs: Union[List[List[MemoryObj]]],
+        starts: List[int],
+        ends: List[int],
+        **kwargs,
+    ):
+        """
+        This function is a generator that moves the KV cache from the paged GPU
+        memory to the memory objects. The first iteration will prepare some
+        related metadata and initiate the transfer in the first layer. In each
+        of the following iterations, it will first wait until the storing of
+        previous layer finishes, and then initiate string the KV cache of the
+        current layer one. The storing process of the KV cache is paged GPU
+        memory -> GPU buffer -> memory objects. The last iteration simply waits
+        for the last layer to finish.
+        In total, this the generator will yield num_layers + 1 times.
+
+        :param memory_objs: The memory objects to store the KV cache. The first
+            dimension is the number of layers, and the second dimension is the
+            number of memory objects (i.e., number of chunks) for each layer.
+
+        :param starts: The starting indices of the KV cache in the corresponding
+            token sequence.
+
+        :param ends: The ending indices of the KV cache in the corresponding
+            token sequence.
+
+        :raises ValueError: If 'slot_mapping' is not provided in kwargs.
+        """
+
+        self.initialize_kvcaches_ptr(**kwargs)
+        assert self.kvcaches is not None, (
+            "kvcaches should be provided in kwargs or initialized beforehand."
+        )
+
+        if "slot_mapping" not in kwargs:
+            raise ValueError("'slot_mapping' should be provided in kwargs.")
+
+        if "sync" not in kwargs:
+            raise ValueError("'sync' should be provided in kwargs.")
+
+        slot_mapping: torch.Tensor = kwargs["slot_mapping"]
+
+        self._lazy_initialize_buffer(self.kvcaches)
+
+        slot_mapping_chunks = []
+        for start, end in zip(starts, ends, strict=False):
+            slot_mapping_chunks.append(slot_mapping[start:end])
+
+        slot_mapping_full = torch.cat(slot_mapping_chunks, dim=0)
+
+        num_tokens = len(slot_mapping_full)
+
+        if self.use_gpu:
+            buffer_shape = self.get_shape(num_tokens)
+            tmp_gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
+                buffer_shape, self.dtype, MemoryFormat.KV_T2D
+            )
+            assert tmp_gpu_buffer_obj is not None, (
+                "Failed to allocate GPU buffer in GPUConnector"
+            )
+            assert tmp_gpu_buffer_obj.tensor is not None
+
+        for layer_id in range(self.num_layers):
+            memory_objs_layer = memory_objs[layer_id]
+            # kvcaches -> gpu_buffer -> memobj
+            if self.use_gpu:
+                t, h, d = self.kvcaches[0][layer_id].shape
+                lmc_ops.single_layer_kv_transfer(
+                    tmp_gpu_buffer_obj.tensor,
+                    self.kvcaches[0][layer_id].view(t, 1, h, d),
+                    self.kvcaches[1][layer_id].view(t, 1, h, d),
+                    slot_mapping_full,
+                    True,
+                    True,
+                )
+
+            start_idx = 0
+
+            for start, end, memory_obj in zip(
+                starts, ends, memory_objs_layer, strict=False
+            ):
+                assert memory_obj.tensor is not None
+                if self.use_gpu:
+                    chunk_len = memory_obj.tensor.shape[0]
+                    memory_obj.tensor.copy_(
+                        tmp_gpu_buffer_obj.tensor[start_idx : start_idx + chunk_len],
+                        non_blocking=True,
+                    )
+                    start_idx += chunk_len
+                else:
+                    lmc_ops.single_layer_kv_transfer(
+                        memory_obj.tensor,
+                        self.kvcaches[0][layer_id],
+                        self.kvcaches[1][layer_id],
+                        slot_mapping[start:end],
+                        True,
+                        True,
+                    )
+
+            yield
+            logger.debug(f"Finished offloading layer {layer_id}")
+
+        # free the buffer memory
+        if self.use_gpu:
+            tmp_gpu_buffer_obj.ref_count_down()
+        yield
+
+    def get_shape(self, num_tokens: int) -> torch.Size:
+        return torch.Size([num_tokens, 2, self.hidden_dim_size])

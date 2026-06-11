@@ -1,0 +1,5 @@
+recursive-include src *.py *.pyi py.typed *.json *.yaml *.yml *.txt *.md
+recursive-include src *.jinja *.jinja2 *.template
+recursive-include src *.c *.cc *.cpp *.cu *.cuh *.h *.hpp
+recursive-include src *.triton *.ttir *.ttgir
+global-exclude __pycache__ *.py[cod] *.so *.dylib *.dll

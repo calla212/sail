@@ -1,0 +1,24 @@
+name: Source Check
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Compile scheduler and LMCache sources
+        run: |
+          python -m py_compile src/vllm/v1/core/sched/cost_model.py src/vllm/v1/core/sched/scheduler.py
+          python -m compileall src/vllm/v1/core/sched src/lmcache

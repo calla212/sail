@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Build outputs and native binaries
+build/
+dist/
+*.so
+*.dylib
+*.dll
+*.a
+*.o
+
+# Local environments
+.venv/
+venv/
+env/
+.env
+
+# Runtime artifacts
+logs/
+results/
+*.log
+*.out
+*.err
+
+# Editors and OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp
