@@ -1,6 +1,7 @@
 # Python
 __pycache__/
 *.py[cod]
+* copy.py
 *.egg-info/
 .pytest_cache/
 .mypy_cache/

@@ -21,11 +21,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.v1.core.encoder_cache_manager import (EncoderCacheManager,
                                                 compute_encoder_budget)
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-from vllm.v1.core.sched.cost_model import (AMMKPCostModel, BMMKPCostModel,
-                                           CLPCostModel, CMMKPCostModel,
-                                           CPPLPCostModel, CostModel,
-                                           LPCostModel, MMKPInfo,
-                                           MMKPCostModel, TestMethodCostModel)
+from vllm.v1.core.sched.cost_model import CLPCostModel, CostModel, MMKPInfo
 from vllm.v1.core.sched.interface import SchedulerInterface
 from vllm.v1.core.sched.output import (CachedRequestData, NewRequestData,
                                        SchedulerOutput)
@@ -40,8 +36,6 @@ from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
-
-import torch
 
 logger = init_logger(__name__)
 
@@ -187,33 +181,15 @@ class Scheduler(SchedulerInterface):
         # LMC: Timing information
         self.last_schedule_time: Optional[float] = None
         self.iteration_count: int = 0  # Track current iteration number
-        self.schedule_strategy = (
-            os.getenv("test_method") or os.getenv("VLLMC_SCHED_MODE", "default")
-        )
-        if self.schedule_strategy == "lagrange":
-            self.cost_model = LagrangeCostModel(self.max_num_scheduled_tokens, self.scheduler_config.long_prefill_token_threshold)
-        elif self.schedule_strategy in ["knapsack", "knapsackv3"]:
-            self.cost_model = KnapsackCostModel(self.max_num_scheduled_tokens, self.scheduler_config.long_prefill_token_threshold)
-        elif self.schedule_strategy == "mmkp":
-            self.cost_model = MMKPCostModel(self.max_num_scheduled_tokens, self.scheduler_config.long_prefill_token_threshold)
-        elif self.schedule_strategy == "ammkp":
-            self.cost_model = AMMKPCostModel(self.max_num_scheduled_tokens, self.scheduler_config.long_prefill_token_threshold)
-        elif self.schedule_strategy == "bmmkp":
-            self.cost_model = BMMKPCostModel(self.max_num_scheduled_tokens, self.scheduler_config.long_prefill_token_threshold)
-        elif self.schedule_strategy == "cmmkp":
-            self.cost_model = CMMKPCostModel(self.max_num_scheduled_tokens, self.scheduler_config.long_prefill_token_threshold)
-        elif self.schedule_strategy == "cppmmkp":
-            self.cost_model = CPPMMKPCostModel(self.max_num_scheduled_tokens, self.scheduler_config.long_prefill_token_threshold)
-        elif self.schedule_strategy == "lp":
-            self.cost_model = LPCostModel(self.max_num_scheduled_tokens, self.scheduler_config.long_prefill_token_threshold)
-        elif self.schedule_strategy == "clp":
-            self.cost_model = CLPCostModel(self.max_num_scheduled_tokens, self.scheduler_config.long_prefill_token_threshold)
-        elif self.schedule_strategy == "cpplp":
-            self.cost_model = CPPLPCostModel(self.max_num_scheduled_tokens, self.scheduler_config.long_prefill_token_threshold)
-        elif self.schedule_strategy == "test_method":
-            self.cost_model = TestMethodCostModel(self.max_num_scheduled_tokens, self.scheduler_config.long_prefill_token_threshold)
+        self.schedule_strategy = os.getenv("VLLMC_SCHED_MODE", "default")
+        if self.schedule_strategy == "clp":
+            self.cost_model = CLPCostModel(
+                self.max_num_scheduled_tokens,
+                self.scheduler_config.long_prefill_token_threshold)
         else:
-            self.cost_model = CostModel(self.max_num_scheduled_tokens, self.scheduler_config.long_prefill_token_threshold)
+            self.cost_model = CostModel(
+                self.max_num_scheduled_tokens,
+                self.scheduler_config.long_prefill_token_threshold)
         # self.cost_model_warmup_threshold: int = int(os.getenv("NUM_WARMUP_REQ", "0"))
 
         self.num_finished_requests: int = 0
@@ -222,10 +198,6 @@ class Scheduler(SchedulerInterface):
         RECOMP_RATE = 0.15
 
         def recomp_costs(num_external_computed_tokens: int) -> tuple[float, int]:
-            if greedy_mode == "online-spf":
-                online_recomp_cost = self.cost_model.recomp2inf_token(
-                    num_external_computed_tokens)
-                return float(online_recomp_cost), online_recomp_cost
             fixed_recomp_cost = RECOMP_RATE * num_external_computed_tokens
             return fixed_recomp_cost, int(fixed_recomp_cost)
 
@@ -237,7 +209,7 @@ class Scheduler(SchedulerInterface):
             for item in requests[start_idx:]:
                 self.waiting.add_request(item[0])
 
-        cache_request_info = greedy_mode == "online-spf"
+        cache_request_info = False
 
         _tmp_num_decode_reqs = 0
         _tmp_num_prefill_reqs = 0
@@ -469,7 +441,7 @@ class Scheduler(SchedulerInterface):
                 recomp_sort_cost, recomp_budget_tokens = recomp_costs(
                     num_external_computed_tokens)
                 eligible_requests.append((
-                    request,                            # 0 
+                    request,                            # 0
                     new_computed_blocks,                # 1
                     num_new_local_computed_tokens,      # 2
                     num_external_computed_tokens,       # 3
@@ -479,20 +451,9 @@ class Scheduler(SchedulerInterface):
                     recomp_budget_tokens,               # 7
                 ))
 
-            if greedy_mode in ("spf", "online-spf"):
+            if greedy_mode == "spf":
                 eligible_requests.sort(
                     key=lambda t: ((t[0].num_tokens - t[5]) + t[6]))
-            elif greedy_mode == "apt":
-                eligible_requests.sort(
-                    key=lambda t: (
-                        (_cur_time - (t[0].last_token_ts
-                                      if t[0].last_token_ts is not None
-                                      else t[0].arrival_time))
-                        / max(t[0].num_tokens - t[5]
-                              + RECOMP_RATE * t[3], 1)
-                    ),
-                    reverse=True,
-                )
             else:
                 raise ValueError(
                     f"Unknown greedy mode: {greedy_mode}")
@@ -713,9 +674,6 @@ class Scheduler(SchedulerInterface):
 
     def _spf_greedy_schedule(self) -> SchedulerOutput:
         return self._greedy_schedule(greedy_mode="spf")
-
-    def _apt_greedy_schedule(self) -> SchedulerOutput:
-        return self._greedy_schedule(greedy_mode="apt")
 
     def _default_schedule(self) -> SchedulerOutput:
         _tmp_num_decode_reqs = 0
@@ -1076,959 +1034,7 @@ class Scheduler(SchedulerInterface):
                 # Count the number of prefix cached tokens.
                 if request.num_cached_tokens < 0:
                     request.num_cached_tokens = num_computed_tokens
-                
-                if num_external_computed_tokens > 0:
-                    _tmp_num_recomp_tokens += num_external_computed_tokens
 
-                # Count prefill/decode requests
-                if num_new_tokens == 1:
-                    _tmp_num_decode_reqs += 1
-                else:
-                    _tmp_num_prefill_reqs += 1
-
-                # Encoder-related.
-                if encoder_inputs_to_schedule:
-                    scheduled_encoder_inputs[request.request_id] = (
-                        encoder_inputs_to_schedule)
-                    # Allocate the encoder cache.
-                    for i in encoder_inputs_to_schedule:
-                        self.encoder_cache_manager.allocate(request, i)
-                    encoder_compute_budget = new_encoder_compute_budget
-
-        # Put back any skipped requests at the head of the waiting queue
-        if skipped_waiting_requests:
-            self.waiting.prepend_requests(skipped_waiting_requests)
-
-        # Check if the scheduling constraints are satisfied.
-        total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
-        assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
-        assert token_budget >= 0
-        assert len(self.running) <= self.max_num_running_reqs
-        # Since some requests in the RUNNING queue may not be scheduled in
-        # this step, the total number of scheduled requests can be smaller than
-        # len(self.running).
-        assert (len(scheduled_new_reqs) + len(scheduled_resumed_reqs) +
-                len(scheduled_running_reqs) <= len(self.running))
-
-        # Get the longest common prefix among all requests in the running queue.
-        # This can be potentially used for cascade attention.
-        num_common_prefix_blocks = [0] * len(
-            self.kv_cache_config.kv_cache_groups)
-        if self.running:
-            any_request = self.running[0]
-            num_common_prefix_blocks = (
-                self.kv_cache_manager.get_num_common_prefix_blocks(
-                    any_request, len(self.running)))
-
-        # Construct the scheduler output.
-        new_reqs_data = [
-            NewRequestData.from_request(
-                req, req_to_new_blocks[req.request_id].get_block_ids())
-            for req in scheduled_new_reqs
-        ]
-        cached_reqs_data = self._make_cached_request_data(
-            scheduled_running_reqs,
-            scheduled_resumed_reqs,
-            num_scheduled_tokens,
-            scheduled_spec_decode_tokens,
-            req_to_new_blocks,
-        )
-        structured_output_request_ids, grammar_bitmask = (
-            self.get_grammar_bitmask(self.running,
-                                    scheduled_spec_decode_tokens))
-        scheduler_output = SchedulerOutput(
-            scheduled_new_reqs=new_reqs_data,
-            scheduled_cached_reqs=cached_reqs_data,
-            num_scheduled_tokens=num_scheduled_tokens,
-            total_num_scheduled_tokens=total_num_scheduled_tokens,
-            scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
-            scheduled_encoder_inputs=scheduled_encoder_inputs,
-            num_common_prefix_blocks=num_common_prefix_blocks,
-            # finished_req_ids is an existing state in the scheduler,
-            # instead of being newly scheduled in this step.
-            # It contains the request IDs that are finished in between
-            # the previous and the current steps.
-            finished_req_ids=self.finished_req_ids,
-            free_encoder_mm_hashes=self.encoder_cache_manager.
-            get_freed_mm_hashes(),
-            structured_output_request_ids=structured_output_request_ids,
-            grammar_bitmask=grammar_bitmask,
-        )
-        
-        # NOTE(Kuntai): this function is designed for multiple purposes:
-        # 1. Plan the KV cache store
-        # 2. Wrap up all the KV cache load / save ops into an opaque object
-        # 3. Clear the internal states of the connector
-        if self.connector is not None:
-            meta = self.connector.build_connector_meta(scheduler_output)
-            scheduler_output.kv_connector_metadata = meta
-
-        # collect KV cache events from KV cache manager
-        events = self.kv_cache_manager.take_events()
-
-        # collect KV cache events from connector
-        if self.connector is not None:
-            connector_events = self.connector.take_events()
-            if connector_events:
-                if events is None:
-                    events = list(connector_events)
-                else:
-                    events.extend(connector_events)
-
-        # publish collected KV cache events
-        if events:
-            batch = KVEventBatch(ts=time.time(), events=events)
-            self.kv_event_publisher.publish(batch)
-
-        self._update_after_schedule(scheduler_output)
-        
-        # Collect and print scheduling statistics
-        self._print_scheduler_stats(
-            scheduled_new_reqs, 
-            scheduled_resumed_reqs, 
-            scheduled_running_reqs,
-            num_scheduled_tokens,
-            total_num_scheduled_tokens,
-            _tmp_num_decode_reqs,
-            _tmp_num_prefill_reqs,
-            _tmp_num_recomp_tokens
-        )
-        self.cost_model.set_running_token_num(_tmp_num_recomp_tokens, total_num_scheduled_tokens)
-        return scheduler_output
-
-    def _req_limit_schedule(self) -> SchedulerOutput:
-        REQ_LIMIT = int(os.getenv("VLLMC_REQ_LIMIT", "0"))
-
-        scheduled_new_reqs: list[Request] = []
-        scheduled_resumed_reqs: list[Request] = []
-        scheduled_running_reqs: list[Request] = []
-        preempted_reqs: list[Request] = []
-
-        req_to_new_blocks: dict[str, KVCacheBlocks] = {}
-        num_scheduled_tokens: dict[str, int] = {}
-        token_budget = self.max_num_scheduled_tokens
-        # Encoder-related.
-        scheduled_encoder_inputs: dict[str, list[int]] = {}
-        encoder_compute_budget = self.max_num_encoder_input_tokens
-        # Spec decode-related.
-        scheduled_spec_decode_tokens: dict[str, list[int]] = {}
-
-        # For logging.
-        scheduled_timestamp = time.monotonic()
-        _cur_time = time.perf_counter()
-
-        # First, schedule the RUNNING requests.
-        req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
-            request = self.running[req_index]
-
-            num_new_tokens = (request.num_tokens_with_spec +
-                            request.num_output_placeholders -
-                            request.num_computed_tokens)
-            if (0 < self.scheduler_config.long_prefill_token_threshold <
-                    num_new_tokens):
-                num_new_tokens = (
-                    self.scheduler_config.long_prefill_token_threshold)
-            num_new_tokens = min(num_new_tokens, token_budget)
-
-            # Make sure the input position does not exceed the max model len.
-            # This is necessary when using spec decoding.
-            num_new_tokens = min(
-                num_new_tokens,
-                self.max_model_len - 1 - request.num_computed_tokens)
-
-            # Schedule encoder inputs.
-            encoder_inputs_to_schedule = None
-            new_encoder_compute_budget = encoder_compute_budget
-            if request.has_encoder_inputs:
-                (encoder_inputs_to_schedule, num_new_tokens,
-                new_encoder_compute_budget
-                ) = self._try_schedule_encoder_inputs(
-                    request, request.num_computed_tokens, num_new_tokens,
-                    encoder_compute_budget)
-
-            if num_new_tokens == 0:
-                # The request cannot be scheduled because one of the following
-                # reasons:
-                # 1. No new tokens to schedule. This may happen when
-                #    (1) PP>1 and we have already scheduled all prompt tokens
-                #    but they are not finished yet.
-                #    (2) Async scheduling and the request has reached to either
-                #    its max_total_tokens or max_model_len.
-                # 2. The encoder budget is exhausted.
-                # 3. The encoder cache is exhausted.
-                # NOTE(woosuk): Here, by doing `continue` instead of `break`,
-                # we do not strictly follow the FCFS scheduling policy and
-                # allow the lower-priority requests to be scheduled.
-                req_index += 1
-                continue
-
-            while True:
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens,
-                    num_lookahead_tokens=self.num_lookahead_tokens)
-                if new_blocks is None:
-                    # The request cannot be scheduled.
-                    # Preempt the lowest-priority request.
-                    if self.policy == SchedulingPolicy.PRIORITY:
-                        preempted_req = max(
-                            self.running,
-                            key=lambda r: (r.priority, r.arrival_time),
-                        )
-                        self.running.remove(preempted_req)
-                        if preempted_req in scheduled_running_reqs:
-                            scheduled_running_reqs.remove(preempted_req)
-                    else:
-                        preempted_req = self.running.pop()
-
-                    self.kv_cache_manager.free(preempted_req)
-                    self.encoder_cache_manager.free(preempted_req)
-                    preempted_req.status = RequestStatus.PREEMPTED
-                    preempted_req.num_computed_tokens = 0
-                    if self.log_stats:
-                        preempted_req.record_event(
-                            EngineCoreEventType.PREEMPTED, scheduled_timestamp)
-
-                    self.waiting.prepend_request(preempted_req)
-                    preempted_reqs.append(preempted_req)
-                    if preempted_req == request:
-                        # No more request to preempt.
-                        can_schedule = False
-                        break
-                else:
-                    # The request can be scheduled.
-                    can_schedule = True
-                    break
-            if not can_schedule:
-                break
-            assert new_blocks is not None
-
-            # Schedule the request.
-            scheduled_running_reqs.append(request)
-            req_to_new_blocks[request.request_id] = new_blocks
-            num_scheduled_tokens[request.request_id] = num_new_tokens
-            token_budget -= num_new_tokens
-            req_index += 1
-
-            # Speculative decode related.
-            if request.spec_token_ids:
-                num_scheduled_spec_tokens = (num_new_tokens +
-                                            request.num_computed_tokens -
-                                            request.num_tokens)
-                if num_scheduled_spec_tokens > 0:
-                    # Trim spec_token_ids list to num_scheduled_spec_tokens.
-                    del request.spec_token_ids[num_scheduled_spec_tokens:]
-                    scheduled_spec_decode_tokens[request.request_id] = (
-                        request.spec_token_ids)
-
-            # Encoder-related.
-            if encoder_inputs_to_schedule:
-                scheduled_encoder_inputs[request.request_id] = (
-                    encoder_inputs_to_schedule)
-                # Allocate the encoder cache.
-                for i in encoder_inputs_to_schedule:
-                    self.encoder_cache_manager.allocate(request, i)
-                encoder_compute_budget = new_encoder_compute_budget
-
-        # Record the LoRAs in scheduled_running_reqs
-        scheduled_loras: set[int] = set()
-        if self.lora_config:
-            scheduled_loras = set(
-                req.lora_request.lora_int_id for req in scheduled_running_reqs
-                if req.lora_request and req.lora_request.lora_int_id > 0)
-            assert len(scheduled_loras) <= self.lora_config.max_loras
-
-        # Use a temporary RequestQueue to collect requests that need to be
-        # skipped and put back at the head of the waiting queue later
-        skipped_waiting_requests = create_request_queue(self.policy)
-
-        # Next, schedule the WAITING requests.
-        if not preempted_reqs:
-            while self.waiting and token_budget > 0:
-                if len(self.running) == self.max_num_running_reqs:
-                    break
-
-                # Check if scheduling new requests would exceed REQ_LIMIT
-                if REQ_LIMIT > 0 and (len(scheduled_new_reqs) + len(scheduled_resumed_reqs) + len(scheduled_running_reqs)) >= REQ_LIMIT:
-                    break
-
-                request = self.waiting.peek_request()
-
-                # KVTransfer: skip request if still waiting for remote kvs.
-                if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                    is_ready = self._update_waiting_for_remote_kv(request)
-                    if is_ready:
-                        request.status = RequestStatus.WAITING
-                    else:
-                        logger.debug(
-                            "%s is still in WAITING_FOR_REMOTE_KVS state.",
-                            request.request_id)
-                        self.waiting.pop_request()
-                        skipped_waiting_requests.prepend_request(request)
-                        continue
-
-                # Skip request if the structured output request is still waiting
-                # for FSM compilation.
-                if request.status == RequestStatus.WAITING_FOR_FSM:
-                    structured_output_req = request.structured_output_request
-                    if structured_output_req and structured_output_req.grammar:
-                        request.status = RequestStatus.WAITING
-                    else:
-                        self.waiting.pop_request()
-                        skipped_waiting_requests.prepend_request(request)
-                        continue
-
-                # Check that adding the request still respects the max_loras
-                # constraint.
-                if (self.lora_config and request.lora_request and
-                    (len(scheduled_loras) == self.lora_config.max_loras and
-                    request.lora_request.lora_int_id not in scheduled_loras)):
-                    # Scheduling would exceed max_loras, skip.
-                    self.waiting.pop_request()
-                    skipped_waiting_requests.prepend_request(request)
-                    continue
-
-                num_external_computed_tokens = 0
-                load_kv_async = False
-
-                # Get already-cached tokens.
-                if request.num_computed_tokens == 0:
-                    # Get locally-cached tokens.
-                    new_computed_blocks, num_new_local_computed_tokens = \
-                        self.kv_cache_manager.get_computed_blocks(
-                            request)
-
-                    # Get externally-cached tokens if using a KVConnector.
-                    if self.connector is not None:
-                        num_external_computed_tokens, load_kv_async = (
-                            self.connector.get_num_new_matched_tokens(
-                                request, num_new_local_computed_tokens))
-
-                        if num_external_computed_tokens is None:
-                            # The request cannot be scheduled because
-                            # the KVConnector couldn't determine
-                            # the number of matched tokens.
-                            self.waiting.pop_request()
-                            skipped_waiting_requests.prepend_request(request)
-                            continue
-
-                    # Total computed tokens (local + external).
-                    num_computed_tokens = (num_new_local_computed_tokens +
-                                        num_external_computed_tokens)
-                # KVTransfer: WAITING reqs have num_computed_tokens > 0
-                # after async KV recvs are completed.
-                else:
-                    new_computed_blocks = (
-                        self.kv_cache_manager.create_empty_block_list())
-                    num_new_local_computed_tokens = 0
-                    num_computed_tokens = request.num_computed_tokens
-
-                encoder_inputs_to_schedule = None
-                new_encoder_compute_budget = encoder_compute_budget
-
-                # KVTransfer: loading remote KV, do not allocate for new work.
-                if load_kv_async:
-                    assert num_external_computed_tokens > 0
-                    num_new_tokens = 0
-                # Number of tokens to be scheduled.
-                else:
-                    # We use `request.num_tokens` instead of
-                    # `request.num_prompt_tokens` to consider the resumed
-                    # requests, which have output tokens.
-                    num_new_tokens = request.num_tokens - num_computed_tokens
-                    if (0 < self.scheduler_config.long_prefill_token_threshold
-                            < num_new_tokens):
-                        num_new_tokens = (
-                            self.scheduler_config.long_prefill_token_threshold)
-
-                    # chunked prefill has to be enabled explicitly to allow
-                    # pooling requests to be chunked
-                    if not self.scheduler_config.chunked_prefill_enabled and \
-                        num_new_tokens > token_budget:
-                        self.waiting.pop_request()
-                        skipped_waiting_requests.prepend_request(request)
-                        continue
-
-                    num_new_tokens = min(num_new_tokens, token_budget)
-                    assert num_new_tokens > 0
-
-                    # Schedule encoder inputs.
-                    if request.has_encoder_inputs:
-                        (encoder_inputs_to_schedule, num_new_tokens,
-                        new_encoder_compute_budget
-                        ) = self._try_schedule_encoder_inputs(
-                            request, num_computed_tokens, num_new_tokens,
-                            encoder_compute_budget)
-                        if num_new_tokens == 0:
-                            # The request cannot be scheduled.
-                            break
-
-                # Handles an edge case when P/D Disaggregation
-                # is used with Spec Decoding where an
-                # extra block gets allocated which
-                # creates a mismatch between the number
-                # of local and remote blocks.
-                effective_lookahead_tokens = (0 if request.num_computed_tokens
-                                            == 0 else
-                                            self.num_lookahead_tokens)
-
-                # Determine if we need to allocate cross-attention blocks.
-                if self.is_encoder_decoder and request.has_encoder_inputs:
-                    # TODO(russellb): For Whisper, we know that the input is
-                    # always padded to the maximum length. If we support other
-                    # encoder-decoder models, this will need to be updated if we
-                    # want to only allocate what is needed.
-                    assert ("whisper"
-                            in self.vllm_config.model_config.model.lower()), (
-                                "Whisper is the only supported "
-                                "encoder-decoder model.")
-                    num_encoder_tokens = MULTIMODAL_REGISTRY.\
-                        get_encdec_max_encoder_len(
-                        self.vllm_config.model_config)
-                else:
-                    num_encoder_tokens = 0
-
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens + num_external_computed_tokens,
-                    num_new_local_computed_tokens,
-                    new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    num_encoder_tokens=num_encoder_tokens,
-                )
-
-                if new_blocks is None:
-                    # The request cannot be scheduled.
-                    break
-
-                # KVTransfer: the connector uses this info to determine
-                # if a load is needed. Note that
-                # This information is used to determine if a load is
-                # needed for this request.
-                if self.connector is not None:
-                    self.connector.update_state_after_alloc(
-                        request,
-                        new_computed_blocks + new_blocks,
-                        num_external_computed_tokens,
-                    )
-
-                # Request was already popped from self.waiting
-                # unless it was re-added above due to new_blocks being None.
-                request = self.waiting.pop_request()
-                if load_kv_async:
-                    # If loading async, allocate memory and put request
-                    # into the WAITING_FOR_REMOTE_KV state.
-                    skipped_waiting_requests.prepend_request(request)
-                    request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
-                    continue
-
-                req_index += 1
-                self.running.append(request)
-                if self.log_stats:
-                    request.record_event(EngineCoreEventType.SCHEDULED,
-                                        scheduled_timestamp)
-                # LMC: Timing information
-                if request.first_scheduled_ts is None:
-                    request.first_scheduled_ts = _cur_time
-                    request.first_scheduled_iter = self.iteration_count
-                if request.status == RequestStatus.WAITING:
-                    scheduled_new_reqs.append(request)
-                elif request.status == RequestStatus.PREEMPTED:
-                    scheduled_resumed_reqs.append(request)
-                else:
-                    raise RuntimeError(
-                        f"Invalid request status: {request.status}")
-
-                if self.lora_config and request.lora_request:
-                    scheduled_loras.add(request.lora_request.lora_int_id)
-                req_to_new_blocks[request.request_id] = (
-                    self.kv_cache_manager.get_blocks(request.request_id))
-                num_scheduled_tokens[request.request_id] = num_new_tokens
-                token_budget -= num_new_tokens
-                request.status = RequestStatus.RUNNING
-                request.num_computed_tokens = num_computed_tokens
-                # Count the number of prefix cached tokens.
-                if request.num_cached_tokens < 0:
-                    request.num_cached_tokens = num_computed_tokens
-                # Encoder-related.
-                if encoder_inputs_to_schedule:
-                    scheduled_encoder_inputs[request.request_id] = (
-                        encoder_inputs_to_schedule)
-                    # Allocate the encoder cache.
-                    for i in encoder_inputs_to_schedule:
-                        self.encoder_cache_manager.allocate(request, i)
-                    encoder_compute_budget = new_encoder_compute_budget
-
-        # Put back any skipped requests at the head of the waiting queue
-        if skipped_waiting_requests:
-            self.waiting.prepend_requests(skipped_waiting_requests)
-
-        # Check if the scheduling constraints are satisfied.
-        total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
-        assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
-        assert token_budget >= 0
-        assert len(self.running) <= self.max_num_running_reqs
-        # Since some requests in the RUNNING queue may not be scheduled in
-        # this step, the total number of scheduled requests can be smaller than
-        # len(self.running).
-        assert (len(scheduled_new_reqs) + len(scheduled_resumed_reqs) +
-                len(scheduled_running_reqs) <= len(self.running))
-
-        # Get the longest common prefix among all requests in the running queue.
-        # This can be potentially used for cascade attention.
-        num_common_prefix_blocks = [0] * len(
-            self.kv_cache_config.kv_cache_groups)
-        if self.running:
-            any_request = self.running[0]
-            num_common_prefix_blocks = (
-                self.kv_cache_manager.get_num_common_prefix_blocks(
-                    any_request, len(self.running)))
-
-        # Construct the scheduler output.
-        new_reqs_data = [
-            NewRequestData.from_request(
-                req, req_to_new_blocks[req.request_id].get_block_ids())
-            for req in scheduled_new_reqs
-        ]
-        cached_reqs_data = self._make_cached_request_data(
-            scheduled_running_reqs,
-            scheduled_resumed_reqs,
-            num_scheduled_tokens,
-            scheduled_spec_decode_tokens,
-            req_to_new_blocks,
-        )
-        structured_output_request_ids, grammar_bitmask = (
-            self.get_grammar_bitmask(self.running,
-                                    scheduled_spec_decode_tokens))
-        scheduler_output = SchedulerOutput(
-            scheduled_new_reqs=new_reqs_data,
-            scheduled_cached_reqs=cached_reqs_data,
-            num_scheduled_tokens=num_scheduled_tokens,
-            total_num_scheduled_tokens=total_num_scheduled_tokens,
-            scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
-            scheduled_encoder_inputs=scheduled_encoder_inputs,
-            num_common_prefix_blocks=num_common_prefix_blocks,
-            # finished_req_ids is an existing state in the scheduler,
-            # instead of being newly scheduled in this step.
-            # It contains the request IDs that are finished in between
-            # the previous and the current steps.
-            finished_req_ids=self.finished_req_ids,
-            free_encoder_mm_hashes=self.encoder_cache_manager.
-            get_freed_mm_hashes(),
-            structured_output_request_ids=structured_output_request_ids,
-            grammar_bitmask=grammar_bitmask,
-        )
-        
-        # NOTE(Kuntai): this function is designed for multiple purposes:
-        # 1. Plan the KV cache store
-        # 2. Wrap up all the KV cache load / save ops into an opaque object
-        # 3. Clear the internal states of the connector
-        if self.connector is not None:
-            meta = self.connector.build_connector_meta(scheduler_output)
-            scheduler_output.kv_connector_metadata = meta
-
-        # collect KV cache events from KV cache manager
-        events = self.kv_cache_manager.take_events()
-
-        # collect KV cache events from connector
-        if self.connector is not None:
-            connector_events = self.connector.take_events()
-            if connector_events:
-                if events is None:
-                    events = list(connector_events)
-                else:
-                    events.extend(connector_events)
-
-        # publish collected KV cache events
-        if events:
-            batch = KVEventBatch(ts=time.time(), events=events)
-            self.kv_event_publisher.publish(batch)
-
-        self._update_after_schedule(scheduler_output)
-        
-        # Collect and print scheduling statistics
-        self._print_scheduler_stats(
-            scheduled_new_reqs, 
-            scheduled_resumed_reqs, 
-            scheduled_running_reqs,
-            num_scheduled_tokens,
-            total_num_scheduled_tokens
-        )
-        return scheduler_output
-
-    def _budget_schedule(self) -> SchedulerOutput:
-        RECOMP_RATE = 0.15
-        
-        _tmp_num_decode_reqs = 0
-        _tmp_num_prefill_reqs = 0
-        _tmp_num_recomp_tokens = 0
-
-        scheduled_new_reqs: list[Request] = []
-        scheduled_resumed_reqs: list[Request] = []
-        scheduled_running_reqs: list[Request] = []
-        preempted_reqs: list[Request] = []
-
-        req_to_new_blocks: dict[str, KVCacheBlocks] = {}
-        num_scheduled_tokens: dict[str, int] = {}
-        token_budget = self.max_num_scheduled_tokens
-        # Encoder-related.
-        scheduled_encoder_inputs: dict[str, list[int]] = {}
-        encoder_compute_budget = self.max_num_encoder_input_tokens
-        # Spec decode-related.
-        scheduled_spec_decode_tokens: dict[str, list[int]] = {}
-
-        # For logging.
-        scheduled_timestamp = time.monotonic()
-        _cur_time = time.perf_counter()
-
-        # First, schedule the RUNNING requests.
-        req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
-            request = self.running[req_index]
-
-            num_new_tokens = (request.num_tokens_with_spec +
-                            request.num_output_placeholders -
-                            request.num_computed_tokens)
-            if (0 < self.scheduler_config.long_prefill_token_threshold <
-                    num_new_tokens):
-                num_new_tokens = (
-                    self.scheduler_config.long_prefill_token_threshold)
-            num_new_tokens = min(num_new_tokens, token_budget)
-
-            # Make sure the input position does not exceed the max model len.
-            # This is necessary when using spec decoding.
-            num_new_tokens = min(
-                num_new_tokens,
-                self.max_model_len - 1 - request.num_computed_tokens)
-
-            # Schedule encoder inputs.
-            encoder_inputs_to_schedule = None
-            new_encoder_compute_budget = encoder_compute_budget
-            if request.has_encoder_inputs:
-                (encoder_inputs_to_schedule, num_new_tokens,
-                new_encoder_compute_budget
-                ) = self._try_schedule_encoder_inputs(
-                    request, request.num_computed_tokens, num_new_tokens,
-                    encoder_compute_budget)
-
-            if num_new_tokens == 0:
-                # The request cannot be scheduled because one of the following
-                # reasons:
-                # 1. No new tokens to schedule. This may happen when
-                #    (1) PP>1 and we have already scheduled all prompt tokens
-                #    but they are not finished yet.
-                #    (2) Async scheduling and the request has reached to either
-                #    its max_total_tokens or max_model_len.
-                # 2. The encoder budget is exhausted.
-                # 3. The encoder cache is exhausted.
-                # NOTE(woosuk): Here, by doing `continue` instead of `break`,
-                # we do not strictly follow the FCFS scheduling policy and
-                # allow the lower-priority requests to be scheduled.
-                req_index += 1
-                continue
-
-            while True:
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens,
-                    num_lookahead_tokens=self.num_lookahead_tokens)
-                if new_blocks is None:
-                    # The request cannot be scheduled.
-                    # Preempt the lowest-priority request.
-                    if self.policy == SchedulingPolicy.PRIORITY:
-                        preempted_req = max(
-                            self.running,
-                            key=lambda r: (r.priority, r.arrival_time),
-                        )
-                        self.running.remove(preempted_req)
-                        if preempted_req in scheduled_running_reqs:
-                            scheduled_running_reqs.remove(preempted_req)
-                    else:
-                        preempted_req = self.running.pop()
-
-                    self.kv_cache_manager.free(preempted_req)
-                    self.encoder_cache_manager.free(preempted_req)
-                    preempted_req.status = RequestStatus.PREEMPTED
-                    preempted_req.num_computed_tokens = 0
-                    if self.log_stats:
-                        preempted_req.record_event(
-                            EngineCoreEventType.PREEMPTED, scheduled_timestamp)
-
-                    self.waiting.prepend_request(preempted_req)
-                    preempted_reqs.append(preempted_req)
-                    if preempted_req == request:
-                        # No more request to preempt.
-                        can_schedule = False
-                        break
-                else:
-                    # The request can be scheduled.
-                    can_schedule = True
-                    break
-            if not can_schedule:
-                break
-            assert new_blocks is not None
-
-            # Schedule the request.
-            scheduled_running_reqs.append(request)
-            req_to_new_blocks[request.request_id] = new_blocks
-            num_scheduled_tokens[request.request_id] = num_new_tokens
-            token_budget -= num_new_tokens
-            req_index += 1
-
-            if num_new_tokens == 1:
-                _tmp_num_decode_reqs += 1
-            else:
-                _tmp_num_prefill_reqs += 1
-
-            # Speculative decode related.
-            if request.spec_token_ids:
-                num_scheduled_spec_tokens = (num_new_tokens +
-                                            request.num_computed_tokens -
-                                            request.num_tokens)
-                if num_scheduled_spec_tokens > 0:
-                    # Trim spec_token_ids list to num_scheduled_spec_tokens.
-                    del request.spec_token_ids[num_scheduled_spec_tokens:]
-                    scheduled_spec_decode_tokens[request.request_id] = (
-                        request.spec_token_ids)
-
-            # Encoder-related.
-            if encoder_inputs_to_schedule:
-                scheduled_encoder_inputs[request.request_id] = (
-                    encoder_inputs_to_schedule)
-                # Allocate the encoder cache.
-                for i in encoder_inputs_to_schedule:
-                    self.encoder_cache_manager.allocate(request, i)
-                encoder_compute_budget = new_encoder_compute_budget
-
-        # Record the LoRAs in scheduled_running_reqs
-        scheduled_loras: set[int] = set()
-        if self.lora_config:
-            scheduled_loras = set(
-                req.lora_request.lora_int_id for req in scheduled_running_reqs
-                if req.lora_request and req.lora_request.lora_int_id > 0)
-            assert len(scheduled_loras) <= self.lora_config.max_loras
-
-        # Use a temporary RequestQueue to collect requests that need to be
-        # skipped and put back at the head of the waiting queue later
-        skipped_waiting_requests = create_request_queue(self.policy)
-
-        # Next, schedule the WAITING requests.
-        if not preempted_reqs:
-            while self.waiting and token_budget > 0:
-                if len(self.running) == self.max_num_running_reqs:
-                    break
-
-                request = self.waiting.peek_request()
-
-                # KVTransfer: skip request if still waiting for remote kvs.
-                if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                    is_ready = self._update_waiting_for_remote_kv(request)
-                    if is_ready:
-                        request.status = RequestStatus.WAITING
-                    else:
-                        logger.debug(
-                            "%s is still in WAITING_FOR_REMOTE_KVS state.",
-                            request.request_id)
-                        self.waiting.pop_request()
-                        skipped_waiting_requests.prepend_request(request)
-                        continue
-
-                # Skip request if the structured output request is still waiting
-                # for FSM compilation.
-                if request.status == RequestStatus.WAITING_FOR_FSM:
-                    structured_output_req = request.structured_output_request
-                    if structured_output_req and structured_output_req.grammar:
-                        request.status = RequestStatus.WAITING
-                    else:
-                        self.waiting.pop_request()
-                        skipped_waiting_requests.prepend_request(request)
-                        continue
-
-                # Check that adding the request still respects the max_loras
-                # constraint.
-                if (self.lora_config and request.lora_request and
-                    (len(scheduled_loras) == self.lora_config.max_loras and
-                    request.lora_request.lora_int_id not in scheduled_loras)):
-                    # Scheduling would exceed max_loras, skip.
-                    self.waiting.pop_request()
-                    skipped_waiting_requests.prepend_request(request)
-                    continue
-
-                num_external_computed_tokens = 0
-                load_kv_async = False
-
-                # Get already-cached tokens.
-                if request.num_computed_tokens == 0:
-                    # Get locally-cached tokens.
-                    new_computed_blocks, num_new_local_computed_tokens = \
-                        self.kv_cache_manager.get_computed_blocks(
-                            request)
-
-                    # Get externally-cached tokens if using a KVConnector.
-                    if self.connector is not None:
-                        num_external_computed_tokens, load_kv_async = (
-                            self.connector.get_num_new_matched_tokens(
-                                request, num_new_local_computed_tokens))
-
-                        if num_external_computed_tokens is None:
-                            # The request cannot be scheduled because
-                            # the KVConnector couldn't determine
-                            # the number of matched tokens.
-                            self.waiting.pop_request()
-                            skipped_waiting_requests.prepend_request(request)
-                            continue
-
-                    # Total computed tokens (local + external).
-                    num_computed_tokens = (num_new_local_computed_tokens +
-                                        num_external_computed_tokens)
-                # KVTransfer: WAITING reqs have num_computed_tokens > 0
-                # after async KV recvs are completed.
-                else:
-                    new_computed_blocks = (
-                        self.kv_cache_manager.create_empty_block_list())
-                    num_new_local_computed_tokens = 0
-                    num_computed_tokens = request.num_computed_tokens
-
-                encoder_inputs_to_schedule = None
-                new_encoder_compute_budget = encoder_compute_budget
-
-                req_token_budget = request.num_tokens - num_computed_tokens + int(RECOMP_RATE * num_external_computed_tokens)
-                # KVTransfer: loading remote KV, do not allocate for new work.
-                if load_kv_async:
-                    assert num_external_computed_tokens > 0
-                    num_new_tokens = 0
-                # Number of tokens to be scheduled.
-                else:
-                    # We use `request.num_tokens` instead of
-                    # `request.num_prompt_tokens` to consider the resumed
-                    # requests, which have output tokens.
-                    num_new_tokens = request.num_tokens - num_computed_tokens
-                    if (0 < self.scheduler_config.long_prefill_token_threshold
-                            < num_new_tokens):
-                        num_new_tokens = (
-                            self.scheduler_config.long_prefill_token_threshold)
-
-                    # chunked prefill has to be enabled explicitly to allow
-                    # pooling requests to be chunked
-                    req_token_budget = num_new_tokens + int(RECOMP_RATE * num_external_computed_tokens)
-                    if not self.scheduler_config.chunked_prefill_enabled and \
-                        req_token_budget > token_budget:
-                        self.waiting.pop_request()
-                        skipped_waiting_requests.prepend_request(request)
-                        continue
-                    # if not self.scheduler_config.chunked_prefill_enabled and \
-                    #     num_new_tokens > token_budget:
-                    #     self.waiting.pop_request()
-                    #     skipped_waiting_requests.prepend_request(request)
-                    #     continue
-
-                    num_new_tokens = min(num_new_tokens, token_budget)
-                    assert num_new_tokens > 0
-
-                    # Schedule encoder inputs.
-                    if request.has_encoder_inputs:
-                        (encoder_inputs_to_schedule, num_new_tokens,
-                        new_encoder_compute_budget
-                        ) = self._try_schedule_encoder_inputs(
-                            request, num_computed_tokens, num_new_tokens,
-                            encoder_compute_budget)
-                        if num_new_tokens == 0:
-                            # The request cannot be scheduled.
-                            break
-                    req_token_budget = num_new_tokens + int(RECOMP_RATE * num_external_computed_tokens)
-
-                # Handles an edge case when P/D Disaggregation
-                # is used with Spec Decoding where an
-                # extra block gets allocated which
-                # creates a mismatch between the number
-                # of local and remote blocks.
-                effective_lookahead_tokens = (0 if request.num_computed_tokens
-                                            == 0 else
-                                            self.num_lookahead_tokens)
-
-                # Determine if we need to allocate cross-attention blocks.
-                if self.is_encoder_decoder and request.has_encoder_inputs:
-                    # TODO(russellb): For Whisper, we know that the input is
-                    # always padded to the maximum length. If we support other
-                    # encoder-decoder models, this will need to be updated if we
-                    # want to only allocate what is needed.
-                    assert ("whisper"
-                            in self.vllm_config.model_config.model.lower()), (
-                                "Whisper is the only supported "
-                                "encoder-decoder model.")
-                    num_encoder_tokens = MULTIMODAL_REGISTRY.\
-                        get_encdec_max_encoder_len(
-                        self.vllm_config.model_config)
-                else:
-                    num_encoder_tokens = 0
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens + num_external_computed_tokens,
-                    num_new_local_computed_tokens,
-                    new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    num_encoder_tokens=num_encoder_tokens,
-                )
-
-                if new_blocks is None:
-                    # The request cannot be scheduled.
-                    break
-
-                # KVTransfer: the connector uses this info to determine
-                # if a load is needed. Note that
-                # This information is used to determine if a load is
-                # needed for this request.
-                if self.connector is not None:
-                    self.connector.update_state_after_alloc(
-                        request,
-                        new_computed_blocks + new_blocks,
-                        num_external_computed_tokens,
-                    )
-
-                # Request was already popped from self.waiting
-                # unless it was re-added above due to new_blocks being None.
-                request = self.waiting.pop_request()
-                if load_kv_async:
-                    # If loading async, allocate memory and put request
-                    # into the WAITING_FOR_REMOTE_KV state.
-                    skipped_waiting_requests.prepend_request(request)
-                    request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
-                    continue
-
-                req_index += 1
-                self.running.append(request)
-                if self.log_stats:
-                    request.record_event(EngineCoreEventType.SCHEDULED,
-                                        scheduled_timestamp)
-                # LMC: Timing information
-                if request.first_scheduled_ts is None:
-                    request.first_scheduled_ts = _cur_time
-                    request.first_scheduled_iter = self.iteration_count
-                if request.status == RequestStatus.WAITING:
-                    scheduled_new_reqs.append(request)
-                elif request.status == RequestStatus.PREEMPTED:
-                    scheduled_resumed_reqs.append(request)
-                else:
-                    raise RuntimeError(
-                        f"Invalid request status: {request.status}")
-
-                if self.lora_config and request.lora_request:
-                    scheduled_loras.add(request.lora_request.lora_int_id)
-                req_to_new_blocks[request.request_id] = (
-                    self.kv_cache_manager.get_blocks(request.request_id))
-                num_scheduled_tokens[request.request_id] = num_new_tokens
-                assert token_budget >= num_new_tokens
-                token_budget = max(token_budget - req_token_budget, 0)
-                # token_budget -= num_new_tokens
-                request.status = RequestStatus.RUNNING
-                request.num_computed_tokens = num_computed_tokens
-                # Count the number of prefix cached tokens.
-                if request.num_cached_tokens < 0:
-                    request.num_cached_tokens = num_computed_tokens
-                
                 if num_external_computed_tokens > 0:
                     _tmp_num_recomp_tokens += num_external_computed_tokens
 
@@ -2133,11 +1139,11 @@ class Scheduler(SchedulerInterface):
             self.kv_event_publisher.publish(batch)
 
         self._update_after_schedule(scheduler_output)
-        
+
         # Collect and print scheduling statistics
         self._print_scheduler_stats(
-            scheduled_new_reqs, 
-            scheduled_resumed_reqs, 
+            scheduled_new_reqs,
+            scheduled_resumed_reqs,
             scheduled_running_reqs,
             num_scheduled_tokens,
             total_num_scheduled_tokens,
@@ -2148,7 +1154,7 @@ class Scheduler(SchedulerInterface):
         self.cost_model.set_running_token_num(_tmp_num_recomp_tokens, total_num_scheduled_tokens)
         return scheduler_output
 
-    def _online_fcfs_schedule(
+    def _rfcfs_schedule(
         self,
         cache_request_info: bool = False,
     ) -> SchedulerOutput:
@@ -2560,7 +1566,7 @@ class Scheduler(SchedulerInterface):
                 # Count the number of prefix cached tokens.
                 if request.num_cached_tokens < 0:
                     request.num_cached_tokens = num_computed_tokens
-                
+
                 if num_external_computed_tokens > 0:
                     _tmp_num_recomp_tokens += num_external_computed_tokens
 
@@ -2665,11 +1671,11 @@ class Scheduler(SchedulerInterface):
             self.kv_event_publisher.publish(batch)
 
         self._update_after_schedule(scheduler_output)
-        
+
         # Collect and print scheduling statistics
         self._print_scheduler_stats(
-            scheduled_new_reqs, 
-            scheduled_resumed_reqs, 
+            scheduled_new_reqs,
+            scheduled_resumed_reqs,
             scheduled_running_reqs,
             num_scheduled_tokens,
             total_num_scheduled_tokens,
@@ -2680,1063 +1686,15 @@ class Scheduler(SchedulerInterface):
         self.cost_model.set_running_token_num(_tmp_num_recomp_tokens, total_num_scheduled_tokens)
         return scheduler_output
 
-    def _online_spf_schedule(self) -> SchedulerOutput:
-        return self._greedy_schedule(greedy_mode="online-spf")
-
-    def _qfcfs_schedule(self) -> SchedulerOutput:
-        return self._online_fcfs_schedule(cache_request_info=True)
-
-    def _recomp_first_schedule(self) -> SchedulerOutput:
-        scheduled_new_reqs: list[Request] = []
-        scheduled_resumed_reqs: list[Request] = []
-        scheduled_running_reqs: list[Request] = []
-        preempted_reqs: list[Request] = []
-
-        req_to_new_blocks: dict[str, KVCacheBlocks] = {}
-        num_scheduled_tokens: dict[str, int] = {}
-        token_budget = self.max_num_scheduled_tokens
-        # Encoder-related.
-        scheduled_encoder_inputs: dict[str, list[int]] = {}
-        encoder_compute_budget = self.max_num_encoder_input_tokens
-        # Spec decode-related.
-        scheduled_spec_decode_tokens: dict[str, list[int]] = {}
-
+    def _clp_schedule(self) -> SchedulerOutput:
         # For logging.
         scheduled_timestamp = time.monotonic()
         _cur_time = time.perf_counter()
-
-        # First, schedule the RUNNING requests.
-        req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
-            request = self.running[req_index]
-
-            num_new_tokens = (request.num_tokens_with_spec +
-                            request.num_output_placeholders -
-                            request.num_computed_tokens)
-            if (0 < self.scheduler_config.long_prefill_token_threshold <
-                    num_new_tokens):
-                num_new_tokens = (
-                    self.scheduler_config.long_prefill_token_threshold)
-            num_new_tokens = min(num_new_tokens, token_budget)
-
-            # Make sure the input position does not exceed the max model len.
-            # This is necessary when using spec decoding.
-            num_new_tokens = min(
-                num_new_tokens,
-                self.max_model_len - 1 - request.num_computed_tokens)
-
-            # Schedule encoder inputs.
-            encoder_inputs_to_schedule = None
-            new_encoder_compute_budget = encoder_compute_budget
-            if request.has_encoder_inputs:
-                (encoder_inputs_to_schedule, num_new_tokens,
-                new_encoder_compute_budget
-                ) = self._try_schedule_encoder_inputs(
-                    request, request.num_computed_tokens, num_new_tokens,
-                    encoder_compute_budget)
-
-            if num_new_tokens == 0:
-                # The request cannot be scheduled because one of the following
-                # reasons:
-                # 1. No new tokens to schedule. This may happen when
-                #    (1) PP>1 and we have already scheduled all prompt tokens
-                #    but they are not finished yet.
-                #    (2) Async scheduling and the request has reached to either
-                #    its max_total_tokens or max_model_len.
-                # 2. The encoder budget is exhausted.
-                # 3. The encoder cache is exhausted.
-                # NOTE(woosuk): Here, by doing `continue` instead of `break`,
-                # we do not strictly follow the FCFS scheduling policy and
-                # allow the lower-priority requests to be scheduled.
-                req_index += 1
-                continue
-
-            while True:
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens,
-                    num_lookahead_tokens=self.num_lookahead_tokens)
-                if new_blocks is None:
-                    # The request cannot be scheduled.
-                    # Preempt the lowest-priority request.
-                    if self.policy == SchedulingPolicy.PRIORITY:
-                        preempted_req = max(
-                            self.running,
-                            key=lambda r: (r.priority, r.arrival_time),
-                        )
-                        self.running.remove(preempted_req)
-                        if preempted_req in scheduled_running_reqs:
-                            scheduled_running_reqs.remove(preempted_req)
-                    else:
-                        preempted_req = self.running.pop()
-
-                    self.kv_cache_manager.free(preempted_req)
-                    self.encoder_cache_manager.free(preempted_req)
-                    preempted_req.status = RequestStatus.PREEMPTED
-                    preempted_req.num_computed_tokens = 0
-                    if self.log_stats:
-                        preempted_req.record_event(
-                            EngineCoreEventType.PREEMPTED, scheduled_timestamp)
-
-                    self.waiting.prepend_request(preempted_req)
-                    preempted_reqs.append(preempted_req)
-                    if preempted_req == request:
-                        # No more request to preempt.
-                        can_schedule = False
-                        break
-                else:
-                    # The request can be scheduled.
-                    can_schedule = True
-                    break
-            if not can_schedule:
-                break
-            assert new_blocks is not None
-
-            # Schedule the request.
-            scheduled_running_reqs.append(request)
-            req_to_new_blocks[request.request_id] = new_blocks
-            num_scheduled_tokens[request.request_id] = num_new_tokens
-            token_budget -= num_new_tokens
-            req_index += 1
-
-            # Speculative decode related.
-            if request.spec_token_ids:
-                num_scheduled_spec_tokens = (num_new_tokens +
-                                            request.num_computed_tokens -
-                                            request.num_tokens)
-                if num_scheduled_spec_tokens > 0:
-                    # Trim spec_token_ids list to num_scheduled_spec_tokens.
-                    del request.spec_token_ids[num_scheduled_spec_tokens:]
-                    scheduled_spec_decode_tokens[request.request_id] = (
-                        request.spec_token_ids)
-
-            # Encoder-related.
-            if encoder_inputs_to_schedule:
-                scheduled_encoder_inputs[request.request_id] = (
-                    encoder_inputs_to_schedule)
-                # Allocate the encoder cache.
-                for i in encoder_inputs_to_schedule:
-                    self.encoder_cache_manager.allocate(request, i)
-                encoder_compute_budget = new_encoder_compute_budget
-
-        # Record the LoRAs in scheduled_running_reqs
-        scheduled_loras: set[int] = set()
-        if self.lora_config:
-            scheduled_loras = set(
-                req.lora_request.lora_int_id for req in scheduled_running_reqs
-                if req.lora_request and req.lora_request.lora_int_id > 0)
-            assert len(scheduled_loras) <= self.lora_config.max_loras
-
-        # Next, schedule the WAITING requests.
-        if not preempted_reqs and len(self.running) < self.max_num_running_reqs:
-            req_status = []
-            self.cost_model.reset_budget(self.max_num_scheduled_tokens - token_budget)
-
-            for request in self.waiting:
-                # KVTransfer: skip request if still waiting for remote kvs.
-                if (request.status == RequestStatus.WAITING_FOR_REMOTE_KVS) or (request.status == RequestStatus.WAITING_FOR_FSM) or (self.lora_config and request.lora_request and (len(scheduled_loras) == self.lora_config.max_loras and request.lora_request.lora_int_id not in scheduled_loras)):
-                    req_status.append(1)
-                    continue
-            
-                num_external_computed_tokens = 0
-
-                # Get already-cached tokens.
-                if request.num_computed_tokens == 0:
-                    # Get locally-cached tokens.
-                    new_computed_blocks, num_new_local_computed_tokens = \
-                        self.kv_cache_manager.get_computed_blocks(
-                            request)
-
-                    # Get externally-cached tokens if using a KVConnector.
-                    if self.connector is not None:
-                        num_external_computed_tokens, load_kv_async = (
-                            self.connector.get_num_new_matched_tokens(
-                                request, num_new_local_computed_tokens))
-
-                        if num_external_computed_tokens is None:
-                            req_status.append(0)
-                            continue
-
-                    # Total computed tokens (local + external).
-                    num_computed_tokens = (num_new_local_computed_tokens +
-                                        num_external_computed_tokens)
-                # KVTransfer: WAITING reqs have num_computed_tokens > 0
-                # after async KV recvs are completed.
-                else:
-                    new_computed_blocks = (
-                        self.kv_cache_manager.create_empty_block_list())
-                    num_new_local_computed_tokens = 0
-                    num_computed_tokens = request.num_computed_tokens
-
-                encoder_inputs_to_schedule = None
-                new_encoder_compute_budget = encoder_compute_budget
-
-                if num_external_computed_tokens == 0:
-                    req_status.append(1)
-                    continue
-
-                if not self.cost_model.can_schedule_recompute(num_external_computed_tokens):
-                    req_status.append(0)
-                    continue
-
-                assert not load_kv_async #FALSE
-
-                # We use `request.num_tokens` instead of
-                # `request.num_prompt_tokens` to consider the resumed
-                # requests, which have output tokens.
-                num_new_tokens = request.num_tokens - num_computed_tokens
-                if (0 < self.scheduler_config.long_prefill_token_threshold
-                        < num_new_tokens):
-                    num_new_tokens = (
-                        self.scheduler_config.long_prefill_token_threshold)
-
-                # chunked prefill has to be enabled explicitly to allow
-                # pooling requests to be chunked
-                inf_budget = self.cost_model.get_inference_budget()
-                if inf_budget <= 0 or (not self.scheduler_config.chunked_prefill_enabled and \
-                    num_new_tokens > inf_budget):
-                    req_status.append(0)
-                    continue
-
-                num_new_tokens = min(num_new_tokens, inf_budget)
-                assert num_new_tokens > 0
-                assert self.cost_model.can_schedule_inference(num_new_tokens)
-
-                # Schedule encoder inputs.
-                assert not request.has_encoder_inputs
-
-                # Handles an edge case when P/D Disaggregation
-                # is used with Spec Decoding where an
-                # extra block gets allocated which
-                # creates a mismatch between the number
-                # of local and remote blocks.
-                effective_lookahead_tokens = (0 if request.num_computed_tokens
-                                            == 0 else
-                                            self.num_lookahead_tokens)
-
-                # Determine if we need to allocate cross-attention blocks.
-                if self.is_encoder_decoder and request.has_encoder_inputs:
-                    # TODO(russellb): For Whisper, we know that the input is
-                    # always padded to the maximum length. If we support other
-                    # encoder-decoder models, this will need to be updated if we
-                    # want to only allocate what is needed.
-                    assert ("whisper"
-                            in self.vllm_config.model_config.model.lower()), (
-                                "Whisper is the only supported "
-                                "encoder-decoder model.")
-                    num_encoder_tokens = MULTIMODAL_REGISTRY.\
-                        get_encdec_max_encoder_len(
-                        self.vllm_config.model_config)
-                else:
-                    num_encoder_tokens = 0
-
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens + num_external_computed_tokens,
-                    num_new_local_computed_tokens,
-                    new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    num_encoder_tokens=num_encoder_tokens,
-                )
-
-                if new_blocks is None:
-                    req_status.append(0)
-                    continue
-
-                # KVTransfer: the connector uses this info to determine
-                # if a load is needed. Note that
-                # This information is used to determine if a load is
-                # needed for this request.
-                if self.connector is not None:
-                    self.connector.update_state_after_alloc(
-                        request,
-                        new_computed_blocks + new_blocks,
-                        num_external_computed_tokens,
-                    )
-                num_scheduled_tokens[request.request_id] = num_new_tokens
-                request.num_computed_tokens = num_computed_tokens
-                # Count the number of prefix cached tokens.
-                if request.num_cached_tokens < 0:
-                    request.num_cached_tokens = num_computed_tokens
-                req_to_new_blocks[request.request_id] = (
-                    self.kv_cache_manager.get_blocks(request.request_id))
-                # Encoder-related.
-                if encoder_inputs_to_schedule:
-                    scheduled_encoder_inputs[request.request_id] = (
-                        encoder_inputs_to_schedule)
-                    # Allocate the encoder cache.
-                    for i in encoder_inputs_to_schedule:
-                        self.encoder_cache_manager.allocate(request, i)
-                    encoder_compute_budget = new_encoder_compute_budget
-                req_status.append(-1)
-
-            assert len(req_status) == len(self.waiting)
-            token_budget = self.cost_model.get_inference_budget()
-            break_flag = False
-
-            for waiting_req_id in range(len(req_status)):
-                request = self.waiting.pop_request()
-                
-                if req_status[waiting_req_id] == -1:
-                    req_index += 1
-                    self.running.append(request)
-                    if self.log_stats:
-                        request.record_event(EngineCoreEventType.SCHEDULED,
-                                            scheduled_timestamp)
-                    # LMC: Timing information
-                    if request.first_scheduled_ts is None:
-                        request.first_scheduled_ts = _cur_time
-                        request.first_scheduled_iter = self.iteration_count
-                    if request.status == RequestStatus.WAITING:
-                        scheduled_new_reqs.append(request)
-                    elif request.status == RequestStatus.PREEMPTED:
-                        scheduled_resumed_reqs.append(request)
-                    else:
-                        raise RuntimeError(f"Invalid request status: {request.status}")
-                    request.status = RequestStatus.RUNNING
-                    if self.lora_config and request.lora_request:
-                        scheduled_loras.add(request.lora_request.lora_int_id)
-                    continue
-                
-                if len(self.running) == self.max_num_running_reqs or break_flag or token_budget <= 0 or req_status[waiting_req_id] == 0:
-                    self.waiting.add_request(request)
-                    continue
-
-                # KVTransfer: skip request if still waiting for remote kvs.
-                if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                    is_ready = self._update_waiting_for_remote_kv(request)
-                    if is_ready:
-                        request.status = RequestStatus.WAITING
-                    else:
-                        logger.debug(
-                            "%s is still in WAITING_FOR_REMOTE_KVS state.",
-                            request.request_id)
-                        self.waiting.add_request(request)
-                        continue
-
-                # Skip request if the structured output request is still waiting
-                # for FSM compilation.
-                if request.status == RequestStatus.WAITING_FOR_FSM:
-                    structured_output_req = request.structured_output_request
-                    if structured_output_req and structured_output_req.grammar:
-                        request.status = RequestStatus.WAITING
-                    else:
-                        self.waiting.add_request(request)
-                        continue
-
-                # Check that adding the request still respects the max_loras
-                # constraint.
-                if (self.lora_config and request.lora_request and
-                    (len(scheduled_loras) == self.lora_config.max_loras and
-                    request.lora_request.lora_int_id not in scheduled_loras)):
-                    # Scheduling would exceed max_loras, skip.
-                    self.waiting.add_request(request)
-                    continue
-
-                num_external_computed_tokens = 0
-                load_kv_async = False
-
-                # Get already-cached tokens.
-                if request.num_computed_tokens == 0:
-                    # Get locally-cached tokens.
-                    new_computed_blocks, num_new_local_computed_tokens = \
-                        self.kv_cache_manager.get_computed_blocks(
-                            request)
-                    # Total computed tokens (local + external).
-                    num_computed_tokens = (num_new_local_computed_tokens +
-                                        num_external_computed_tokens)
-                # KVTransfer: WAITING reqs have num_computed_tokens > 0
-                # after async KV recvs are completed.
-                else:
-                    new_computed_blocks = (
-                        self.kv_cache_manager.create_empty_block_list())
-                    num_new_local_computed_tokens = 0
-                    num_computed_tokens = request.num_computed_tokens
-
-                encoder_inputs_to_schedule = None
-                new_encoder_compute_budget = encoder_compute_budget
-
-                assert num_external_computed_tokens == 0
-                # KVTransfer: loading remote KV, do not allocate for new work.
-                if load_kv_async:
-                    assert num_external_computed_tokens > 0
-                    num_new_tokens = 0
-                # Number of tokens to be scheduled.
-                else:
-                    # We use `request.num_tokens` instead of
-                    # `request.num_prompt_tokens` to consider the resumed
-                    # requests, which have output tokens.
-                    num_new_tokens = request.num_tokens - num_computed_tokens
-                    if (0 < self.scheduler_config.long_prefill_token_threshold
-                            < num_new_tokens):
-                        num_new_tokens = (
-                            self.scheduler_config.long_prefill_token_threshold)
-
-                    # chunked prefill has to be enabled explicitly to allow
-                    # pooling requests to be chunked
-                    if not self.scheduler_config.chunked_prefill_enabled and \
-                        num_new_tokens > token_budget:
-                        self.waiting.add_request(request)
-                        continue
-
-                    num_new_tokens = min(num_new_tokens, token_budget)
-                    assert num_new_tokens > 0
-
-                    # Schedule encoder inputs.
-                    if request.has_encoder_inputs:
-                        (encoder_inputs_to_schedule, num_new_tokens,
-                        new_encoder_compute_budget
-                        ) = self._try_schedule_encoder_inputs(
-                            request, num_computed_tokens, num_new_tokens,
-                            encoder_compute_budget)
-                        if num_new_tokens == 0:
-                            # The request cannot be scheduled.
-                            self.waiting.add_request(request)
-                            break_flag = True
-                            continue
-                
-                if num_new_tokens > token_budget:
-                    self.waiting.add_request(request)
-                    continue
-
-                # Handles an edge case when P/D Disaggregation
-                # is used with Spec Decoding where an
-                # extra block gets allocated which
-                # creates a mismatch between the number
-                # of local and remote blocks.
-                effective_lookahead_tokens = (0 if request.num_computed_tokens
-                                            == 0 else
-                                            self.num_lookahead_tokens)
-
-                # Determine if we need to allocate cross-attention blocks.
-                if self.is_encoder_decoder and request.has_encoder_inputs:
-                    # TODO(russellb): For Whisper, we know that the input is
-                    # always padded to the maximum length. If we support other
-                    # encoder-decoder models, this will need to be updated if we
-                    # want to only allocate what is needed.
-                    assert ("whisper"
-                            in self.vllm_config.model_config.model.lower()), (
-                                "Whisper is the only supported "
-                                "encoder-decoder model.")
-                    num_encoder_tokens = MULTIMODAL_REGISTRY.\
-                        get_encdec_max_encoder_len(
-                        self.vllm_config.model_config)
-                else:
-                    num_encoder_tokens = 0
-
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens + num_external_computed_tokens,
-                    num_new_local_computed_tokens,
-                    new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    num_encoder_tokens=num_encoder_tokens,
-                )
-
-                if new_blocks is None:
-                    self.waiting.add_request(request)
-                    break_flag = True
-                    continue
-
-                # KVTransfer: the connector uses this info to determine
-                # if a load is needed. Note that
-                # This information is used to determine if a load is
-                # needed for this request.
-                if self.connector is not None:
-                    self.connector.update_state_after_alloc(
-                        request,
-                        new_computed_blocks + new_blocks,
-                        num_external_computed_tokens,
-                    )
-
-                # Request was already popped from self.waiting
-                # unless it was re-added above due to new_blocks being None.
-                if load_kv_async:
-                    # If loading async, allocate memory and put request
-                    # into the WAITING_FOR_REMOTE_KV state.
-                    self.waiting.add_request(request)
-                    request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
-                    continue
-
-                req_index += 1
-                self.running.append(request)
-                if self.log_stats:
-                    request.record_event(EngineCoreEventType.SCHEDULED,
-                                        scheduled_timestamp)
-                # LMC: Timing information
-                if request.first_scheduled_ts is None:
-                    request.first_scheduled_ts = _cur_time
-                    request.first_scheduled_iter = self.iteration_count
-                if request.status == RequestStatus.WAITING:
-                    scheduled_new_reqs.append(request)
-                elif request.status == RequestStatus.PREEMPTED:
-                    scheduled_resumed_reqs.append(request)
-                else:
-                    raise RuntimeError(
-                        f"Invalid request status: {request.status}")
-
-                if self.lora_config and request.lora_request:
-                    scheduled_loras.add(request.lora_request.lora_int_id)
-                req_to_new_blocks[request.request_id] = (
-                    self.kv_cache_manager.get_blocks(request.request_id))
-                num_scheduled_tokens[request.request_id] = num_new_tokens
-                token_budget -= num_new_tokens
-                request.status = RequestStatus.RUNNING
-                request.num_computed_tokens = num_computed_tokens
-                # Count the number of prefix cached tokens.
-                if request.num_cached_tokens < 0:
-                    request.num_cached_tokens = num_computed_tokens
-                # Encoder-related.
-                if encoder_inputs_to_schedule:
-                    scheduled_encoder_inputs[request.request_id] = (
-                        encoder_inputs_to_schedule)
-                    # Allocate the encoder cache.
-                    for i in encoder_inputs_to_schedule:
-                        self.encoder_cache_manager.allocate(request, i)
-                    encoder_compute_budget = new_encoder_compute_budget
-
-        # Put back any skipped requests at the head of the waiting queue
-        # if skipped_waiting_requests:
-        #     self.waiting.prepend_requests(skipped_waiting_requests)
-
-        # Check if the scheduling constraints are satisfied.
-        total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
-        assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
-        assert token_budget >= 0
-        assert len(self.running) <= self.max_num_running_reqs
-        # Since some requests in the RUNNING queue may not be scheduled in
-        # this step, the total number of scheduled requests can be smaller than
-        # len(self.running).
-        assert (len(scheduled_new_reqs) + len(scheduled_resumed_reqs) +
-                len(scheduled_running_reqs) <= len(self.running))
-
-        # Get the longest common prefix among all requests in the running queue.
-        # This can be potentially used for cascade attention.
-        num_common_prefix_blocks = [0] * len(
-            self.kv_cache_config.kv_cache_groups)
-        if self.running:
-            any_request = self.running[0]
-            num_common_prefix_blocks = (
-                self.kv_cache_manager.get_num_common_prefix_blocks(
-                    any_request, len(self.running)))
-
-        # Construct the scheduler output.
-        new_reqs_data = [
-            NewRequestData.from_request(
-                req, req_to_new_blocks[req.request_id].get_block_ids())
-            for req in scheduled_new_reqs
-        ]
-        cached_reqs_data = self._make_cached_request_data(
-            scheduled_running_reqs,
-            scheduled_resumed_reqs,
-            num_scheduled_tokens,
-            scheduled_spec_decode_tokens,
-            req_to_new_blocks,
-        )
-        structured_output_request_ids, grammar_bitmask = (
-            self.get_grammar_bitmask(self.running,
-                                    scheduled_spec_decode_tokens))
-        scheduler_output = SchedulerOutput(
-            scheduled_new_reqs=new_reqs_data,
-            scheduled_cached_reqs=cached_reqs_data,
-            num_scheduled_tokens=num_scheduled_tokens,
-            total_num_scheduled_tokens=total_num_scheduled_tokens,
-            scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
-            scheduled_encoder_inputs=scheduled_encoder_inputs,
-            num_common_prefix_blocks=num_common_prefix_blocks,
-            # finished_req_ids is an existing state in the scheduler,
-            # instead of being newly scheduled in this step.
-            # It contains the request IDs that are finished in between
-            # the previous and the current steps.
-            finished_req_ids=self.finished_req_ids,
-            free_encoder_mm_hashes=self.encoder_cache_manager.
-            get_freed_mm_hashes(),
-            structured_output_request_ids=structured_output_request_ids,
-            grammar_bitmask=grammar_bitmask,
-        )
-        
-        # NOTE(Kuntai): this function is designed for multiple purposes:
-        # 1. Plan the KV cache store
-        # 2. Wrap up all the KV cache load / save ops into an opaque object
-        # 3. Clear the internal states of the connector
-        if self.connector is not None:
-            meta = self.connector.build_connector_meta(scheduler_output)
-            scheduler_output.kv_connector_metadata = meta
-
-        # collect KV cache events from KV cache manager
-        events = self.kv_cache_manager.take_events()
-
-        # collect KV cache events from connector
-        if self.connector is not None:
-            connector_events = self.connector.take_events()
-            if connector_events:
-                if events is None:
-                    events = list(connector_events)
-                else:
-                    events.extend(connector_events)
-
-        # publish collected KV cache events
-        if events:
-            batch = KVEventBatch(ts=time.time(), events=events)
-            self.kv_event_publisher.publish(batch)
-
-        self._update_after_schedule(scheduler_output)
-        
-        # Collect and print scheduling statistics
-        self._print_scheduler_stats(
-            scheduled_new_reqs, 
-            scheduled_resumed_reqs, 
-            scheduled_running_reqs,
-            num_scheduled_tokens,
-            total_num_scheduled_tokens
-        )
-        return scheduler_output
-
-    def _lagrange_schedule(self) -> SchedulerOutput:
-        _tmp_num_decode_reqs = 0
-        _tmp_num_prefill_reqs = 0
-        _tmp_num_recomp_tokens = 0
-        
-        scheduled_new_reqs: list[Request] = []
-        scheduled_resumed_reqs: list[Request] = []
-        scheduled_running_reqs: list[Request] = []
-        preempted_reqs: list[Request] = []
-
-        req_to_new_blocks: dict[str, KVCacheBlocks] = {}
-        num_scheduled_tokens: dict[str, int] = {}
-        token_budget = self.max_num_scheduled_tokens
-        # Encoder-related.
-        scheduled_encoder_inputs: dict[str, list[int]] = {}
-        encoder_compute_budget = self.max_num_encoder_input_tokens
-        # Spec decode-related.
-        scheduled_spec_decode_tokens: dict[str, list[int]] = {}
-
-        # For logging.
-        scheduled_timestamp = time.monotonic()
-        _cur_time = time.perf_counter()
-
-        # First, schedule the RUNNING requests.
-        req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
-            request = self.running[req_index]
-
-            num_new_tokens = (request.num_tokens_with_spec +
-                            request.num_output_placeholders -
-                            request.num_computed_tokens)
-            if (0 < self.scheduler_config.long_prefill_token_threshold <
-                    num_new_tokens):
-                num_new_tokens = (
-                    self.scheduler_config.long_prefill_token_threshold)
-            num_new_tokens = min(num_new_tokens, token_budget)
-
-            # Make sure the input position does not exceed the max model len.
-            # This is necessary when using spec decoding.
-            num_new_tokens = min(
-                num_new_tokens,
-                self.max_model_len - 1 - request.num_computed_tokens)
-
-            # Schedule encoder inputs.
-            encoder_inputs_to_schedule = None
-            new_encoder_compute_budget = encoder_compute_budget
-            if request.has_encoder_inputs:
-                (encoder_inputs_to_schedule, num_new_tokens,
-                new_encoder_compute_budget
-                ) = self._try_schedule_encoder_inputs(
-                    request, request.num_computed_tokens, num_new_tokens,
-                    encoder_compute_budget)
-
-            if num_new_tokens == 0:
-                # The request cannot be scheduled because one of the following
-                # reasons:
-                # 1. No new tokens to schedule. This may happen when
-                #    (1) PP>1 and we have already scheduled all prompt tokens
-                #    but they are not finished yet.
-                #    (2) Async scheduling and the request has reached to either
-                #    its max_total_tokens or max_model_len.
-                # 2. The encoder budget is exhausted.
-                # 3. The encoder cache is exhausted.
-                # NOTE(woosuk): Here, by doing `continue` instead of `break`,
-                # we do not strictly follow the FCFS scheduling policy and
-                # allow the lower-priority requests to be scheduled.
-                req_index += 1
-                continue
-
-            while True:
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens,
-                    num_lookahead_tokens=self.num_lookahead_tokens)
-                if new_blocks is None:
-                    # The request cannot be scheduled.
-                    # Preempt the lowest-priority request.
-                    if self.policy == SchedulingPolicy.PRIORITY:
-                        preempted_req = max(
-                            self.running,
-                            key=lambda r: (r.priority, r.arrival_time),
-                        )
-                        self.running.remove(preempted_req)
-                        if preempted_req in scheduled_running_reqs:
-                            scheduled_running_reqs.remove(preempted_req)
-                    else:
-                        preempted_req = self.running.pop()
-
-                    self.kv_cache_manager.free(preempted_req)
-                    self.encoder_cache_manager.free(preempted_req)
-                    preempted_req.status = RequestStatus.PREEMPTED
-                    preempted_req.num_computed_tokens = 0
-                    if self.log_stats:
-                        preempted_req.record_event(
-                            EngineCoreEventType.PREEMPTED, scheduled_timestamp)
-
-                    self.waiting.prepend_request(preempted_req)
-                    preempted_reqs.append(preempted_req)
-                    if preempted_req == request:
-                        # No more request to preempt.
-                        can_schedule = False
-                        break
-                else:
-                    # The request can be scheduled.
-                    can_schedule = True
-                    break
-            if not can_schedule:
-                break
-            assert new_blocks is not None
-
-            # Schedule the request.
-            scheduled_running_reqs.append(request)
-            req_to_new_blocks[request.request_id] = new_blocks
-            num_scheduled_tokens[request.request_id] = num_new_tokens
-            token_budget -= num_new_tokens
-            req_index += 1
-
-            if num_new_tokens == 1:
-                _tmp_num_decode_reqs += 1
-            else:
-                _tmp_num_prefill_reqs += 1
-
-            # Speculative decode related.
-            if request.spec_token_ids:
-                num_scheduled_spec_tokens = (num_new_tokens +
-                                            request.num_computed_tokens -
-                                            request.num_tokens)
-                if num_scheduled_spec_tokens > 0:
-                    # Trim spec_token_ids list to num_scheduled_spec_tokens.
-                    del request.spec_token_ids[num_scheduled_spec_tokens:]
-                    scheduled_spec_decode_tokens[request.request_id] = (
-                        request.spec_token_ids)
-
-            # Encoder-related.
-            if encoder_inputs_to_schedule:
-                scheduled_encoder_inputs[request.request_id] = (
-                    encoder_inputs_to_schedule)
-                # Allocate the encoder cache.
-                for i in encoder_inputs_to_schedule:
-                    self.encoder_cache_manager.allocate(request, i)
-                encoder_compute_budget = new_encoder_compute_budget
-
-        # Record the LoRAs in scheduled_running_reqs
-        scheduled_loras: set[int] = set()
-        if self.lora_config:
-            scheduled_loras = set(
-                req.lora_request.lora_int_id for req in scheduled_running_reqs
-                if req.lora_request and req.lora_request.lora_int_id > 0)
-            assert len(scheduled_loras) <= self.lora_config.max_loras
-
-        # Resource budgets
-        self.cost_model.reset_lagrange(len(self.waiting) + len(self.running), self.max_num_scheduled_tokens - token_budget, self.kv_cache_manager.block_pool.get_num_free_blocks())
-        req_status = []
-        
-        if not preempted_reqs and (len(self.running) < self.max_num_running_reqs):
-            for request in self.waiting:
-                # KVTransfer: skip request if still waiting for remote kvs.
-                if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                    is_ready = self._update_waiting_for_remote_kv(request)
-                    if is_ready:
-                        request.status = RequestStatus.WAITING
-                    else:
-                        req_status.append(0)
-                        continue
-
-                # Skip request if the structured output request is still waiting
-                # for FSM compilation.
-                if request.status == RequestStatus.WAITING_FOR_FSM:
-                    structured_output_req = request.structured_output_request
-                    if structured_output_req and structured_output_req.grammar:
-                        request.status = RequestStatus.WAITING
-                    else:
-                        req_status.append(0)
-                        continue
-
-                # Check that adding the request still respects the max_loras
-                # constraint.
-                if (self.lora_config and request.lora_request and
-                    (len(scheduled_loras) == self.lora_config.max_loras and
-                    request.lora_request.lora_int_id not in scheduled_loras)):
-                    # Scheduling would exceed max_loras, skip.
-                    req_status.append(0)
-                    continue
-            
-                num_external_computed_tokens = 0
-                load_kv_async = False
-                
-                if request.num_computed_tokens == 0:
-                    new_computed_blocks, num_new_local_computed_tokens = \
-                        self.kv_cache_manager.get_computed_blocks(request)
-                    
-                    if self.connector is not None:
-                        num_external_computed_tokens, load_kv_async = (
-                            self.connector.get_num_new_matched_tokens(
-                                request, num_new_local_computed_tokens))
-
-                        if num_external_computed_tokens is None:
-                            req_status.append(0)
-                            continue
-                    
-                    num_computed_tokens = num_new_local_computed_tokens + num_external_computed_tokens
-                else:
-                    new_computed_blocks = self.kv_cache_manager.create_empty_block_list()
-                    num_new_local_computed_tokens = 0
-                    num_computed_tokens = request.num_computed_tokens
-                
-                if load_kv_async:
-                    req_status.append(0)
-                    continue
-                
-                num_new_tokens = request.num_tokens - num_computed_tokens
-                if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
-                    num_new_tokens = self.scheduler_config.long_prefill_token_threshold
-                
-                # Add request info for Lagrange optimization with all necessary state
-                self.cost_model.add_request_lginfo(
-                    request, num_computed_tokens, num_new_tokens,
-                    num_new_local_computed_tokens, new_computed_blocks,
-                    num_external_computed_tokens)
-                if num_external_computed_tokens > 0:
-                    req_status.append(-1)
-                else:
-                    req_status.append(1)
-        
-            assert len(req_status) == len(self.waiting)
-            self.cost_model.run_lagrange()
-            _tmp_new_req_num = 0
-            _tmp_new_tok_num = 0
-            for req_info in self.cost_model.request_lginfo:
-                if req_info.selected_tokens > 0:
-                    _tmp_new_req_num += 1
-                    _tmp_new_tok_num += req_info.selected_tokens
-
-            for waiting_req_id in range(len(req_status)):
-                request = self.waiting.pop_request()
-
-                if req_status[waiting_req_id] == 0:
-                    self.waiting.add_request(request)
-                    continue
-                
-                req_info = self.cost_model.get_next_lginfo()
-                assert req_info.request.request_id == request.request_id
-                if req_info.selected_tokens <= 0:
-                    self.waiting.add_request(request)
-                    continue
-                
-                if len(self.running) >= self.max_num_running_reqs:
-                    self.waiting.add_request(request)
-                    continue
-
-                num_computed_tokens = req_info.num_computed_tokens
-                num_new_local_computed_tokens = req_info.num_new_local_computed_tokens
-                new_computed_blocks = req_info.new_computed_blocks
-                num_external_computed_tokens = req_info.num_external_computed_tokens
-                num_new_tokens = req_info.selected_tokens - req_info.recomp_token_num
-                assert num_new_tokens > 0
-
-                encoder_inputs_to_schedule = None
-                new_encoder_compute_budget = encoder_compute_budget
-                
-                effective_lookahead_tokens = (0 if num_computed_tokens == 0 
-                                            else self.num_lookahead_tokens)
-                
-                if self.is_encoder_decoder and request.has_encoder_inputs:
-                    assert ("whisper"
-                            in self.vllm_config.model_config.model.lower()), (
-                                "Whisper is the only supported "
-                                "encoder-decoder model.")
-                    num_encoder_tokens = MULTIMODAL_REGISTRY.\
-                        get_encdec_max_encoder_len(
-                        self.vllm_config.model_config)
-                else:
-                    num_encoder_tokens = 0
-                
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens + num_external_computed_tokens,
-                    num_new_local_computed_tokens,
-                    new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    delay_cache_blocks=False,
-                    num_encoder_tokens=num_encoder_tokens,
-                )
-                
-                if new_blocks is None:
-                    self.waiting.add_request(request)
-                    continue
-                
-                if self.connector is not None:
-                    self.connector.update_state_after_alloc(
-                        request,
-                        new_computed_blocks + new_blocks,
-                        num_external_computed_tokens,
-                    )
-                
-                req_index += 1
-                self.running.append(request)
-                if self.log_stats:
-                    request.record_event(EngineCoreEventType.SCHEDULED,
-                                        scheduled_timestamp)
-                # LMC: Timing information
-                if request.first_scheduled_ts is None:
-                    request.first_scheduled_ts = _cur_time
-                    request.first_scheduled_iter = self.iteration_count
-                if request.status == RequestStatus.WAITING:
-                    scheduled_new_reqs.append(request)
-                elif request.status == RequestStatus.PREEMPTED:
-                    scheduled_resumed_reqs.append(request)
-                else:
-                    raise RuntimeError(f"Invalid request status: {request.status}")
-
-                if self.lora_config and request.lora_request:
-                    scheduled_loras.add(request.lora_request.lora_int_id)
-                req_to_new_blocks[request.request_id] = (
-                    self.kv_cache_manager.get_blocks(request.request_id))
-                num_scheduled_tokens[request.request_id] = num_new_tokens
-                request.status = RequestStatus.RUNNING
-                request.num_computed_tokens = num_computed_tokens
-                # Count the number of prefix cached tokens.
-                if request.num_cached_tokens < 0:
-                    request.num_cached_tokens = num_computed_tokens
-                
-                if num_external_computed_tokens > 0:
-                    _tmp_num_recomp_tokens += num_external_computed_tokens
-
-                # Count prefill/decode requests
-                if num_new_tokens == 1:
-                    _tmp_num_decode_reqs += 1
-                else:
-                    _tmp_num_prefill_reqs += 1
-
-                # Encoder-related.
-                if encoder_inputs_to_schedule:
-                    scheduled_encoder_inputs[request.request_id] = (
-                        encoder_inputs_to_schedule)
-                    # Allocate the encoder cache.
-                    for i in encoder_inputs_to_schedule:
-                        self.encoder_cache_manager.allocate(request, i)
-                    encoder_compute_budget = new_encoder_compute_budget
-    
-        # Check if the scheduling constraints are satisfied.
-        total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
-        assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens, f"Scheduled {total_num_scheduled_tokens} tokens exceeds max {self.max_num_scheduled_tokens}"
-        assert len(self.running) <= self.max_num_running_reqs, f"Running {len(self.running)} requests exceeds max {self.max_num_running_reqs}"
-        # Since some requests in the RUNNING queue may not be scheduled in
-        # this step, the total number of scheduled requests can be smaller than
-        # len(self.running).
-        assert (len(scheduled_new_reqs) + len(scheduled_resumed_reqs) +
-                len(scheduled_running_reqs) <= len(self.running))
-
-        # Get the longest common prefix among all requests in the running queue.
-        # This can be potentially used for cascade attention.
-        num_common_prefix_blocks = [0] * len(
-            self.kv_cache_config.kv_cache_groups)
-        if self.running:
-            any_request = self.running[0]
-            num_common_prefix_blocks = (
-                self.kv_cache_manager.get_num_common_prefix_blocks(
-                    any_request, len(self.running)))
-
-        # Construct the scheduler output.
-        new_reqs_data = [
-            NewRequestData.from_request(
-                req, req_to_new_blocks[req.request_id].get_block_ids())
-            for req in scheduled_new_reqs
-        ]
-        cached_reqs_data = self._make_cached_request_data(
-            scheduled_running_reqs,
-            scheduled_resumed_reqs,
-            num_scheduled_tokens,
-            scheduled_spec_decode_tokens,
-            req_to_new_blocks,
-        )
-        structured_output_request_ids, grammar_bitmask = (
-            self.get_grammar_bitmask(self.running,
-                                    scheduled_spec_decode_tokens))
-        scheduler_output = SchedulerOutput(
-            scheduled_new_reqs=new_reqs_data,
-            scheduled_cached_reqs=cached_reqs_data,
-            num_scheduled_tokens=num_scheduled_tokens,
-            total_num_scheduled_tokens=total_num_scheduled_tokens,
-            scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
-            scheduled_encoder_inputs=scheduled_encoder_inputs,
-            num_common_prefix_blocks=num_common_prefix_blocks,
-            # finished_req_ids is an existing state in the scheduler,
-            # instead of being newly scheduled in this step.
-            # It contains the request IDs that are finished in between
-            # the previous and the current steps.
-            finished_req_ids=self.finished_req_ids,
-            free_encoder_mm_hashes=self.encoder_cache_manager.
-            get_freed_mm_hashes(),
-            structured_output_request_ids=structured_output_request_ids,
-            grammar_bitmask=grammar_bitmask,
-        )
-        
-        # NOTE(Kuntai): this function is designed for multiple purposes:
-        # 1. Plan the KV cache store
-        # 2. Wrap up all the KV cache load / save ops into an opaque object
-        # 3. Clear the internal states of the connector
-        if self.connector is not None:
-            meta = self.connector.build_connector_meta(scheduler_output)
-            scheduler_output.kv_connector_metadata = meta
-
-        # collect KV cache events from KV cache manager
-        events = self.kv_cache_manager.take_events()
-
-        # collect KV cache events from connector
-        if self.connector is not None:
-            connector_events = self.connector.take_events()
-            if connector_events:
-                if events is None:
-                    events = list(connector_events)
-                else:
-                    events.extend(connector_events)
-
-        # publish collected KV cache events
-        if events:
-            batch = KVEventBatch(ts=time.time(), events=events)
-            self.kv_event_publisher.publish(batch)
-
-        self._update_after_schedule(scheduler_output)
-        
-        # Collect and print scheduling statistics
-        self._print_scheduler_stats(
-            scheduled_new_reqs, 
-            scheduled_resumed_reqs, 
-            scheduled_running_reqs,
-            num_scheduled_tokens,
-            total_num_scheduled_tokens,
-            _tmp_num_decode_reqs,
-            _tmp_num_prefill_reqs,
-            _tmp_num_recomp_tokens
-        )
-        self.cost_model.set_running_token_num(_tmp_num_recomp_tokens, total_num_scheduled_tokens)
-        return scheduler_output 
-
-    def _knapsack_schedule(self) -> SchedulerOutput:
-        _knapsack_strategy = os.getenv("KNAPSACK_STRATEGY", "default")
 
         _tmp_num_decode_reqs = 0
         _tmp_num_prefill_reqs = 0
         _tmp_num_recomp_tokens = 0
-        
+
         scheduled_new_reqs: list[Request] = []
         scheduled_resumed_reqs: list[Request] = []
         scheduled_running_reqs: list[Request] = []
@@ -3750,11 +1708,6 @@ class Scheduler(SchedulerInterface):
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
         scheduled_spec_decode_tokens: dict[str, list[int]] = {}
-
-        
-        # For logging.
-        scheduled_timestamp = time.monotonic()
-        _cur_time = time.perf_counter()
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -3886,7 +1839,7 @@ class Scheduler(SchedulerInterface):
         # Resource budgets
         self.cost_model.reset(len(self.waiting) + len(self.running), self.max_num_scheduled_tokens - token_budget, self.kv_cache_manager.block_pool.get_num_free_blocks())
         req_status = []
-        
+
         if not preempted_reqs and (len(self.running) < self.max_num_running_reqs):
             for request in self.waiting:
                 # KVTransfer: skip request if still waiting for remote kvs.
@@ -3916,452 +1869,7 @@ class Scheduler(SchedulerInterface):
                     # Scheduling would exceed max_loras, skip.
                     req_status.append(0)
                     continue
-            
-                if self.cost_model.early_stop(_cur_time):
-                    req_status.append(0)
-                    continue
-                    
-                num_external_computed_tokens = 0
-                load_kv_async = False
-                
-                if request.num_computed_tokens == 0:
-                    new_computed_blocks, num_new_local_computed_tokens = \
-                        self.kv_cache_manager.get_computed_blocks(request)
-                    
-                    if self.connector is not None:
-                        num_external_computed_tokens, load_kv_async = (
-                            self.connector.get_num_new_matched_tokens(
-                                request, num_new_local_computed_tokens))
 
-                        if num_external_computed_tokens is None:
-                            req_status.append(0)
-                            continue
-                    
-                    num_computed_tokens = num_new_local_computed_tokens + num_external_computed_tokens
-                else:
-                    new_computed_blocks = self.kv_cache_manager.create_empty_block_list()
-                    num_new_local_computed_tokens = 0
-                    num_computed_tokens = request.num_computed_tokens
-                
-                if load_kv_async:
-                    req_status.append(0)
-                    continue
-                
-                num_new_tokens = request.num_tokens - num_computed_tokens
-                # if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
-                #     num_new_tokens = self.scheduler_config.long_prefill_token_threshold
-
-                self.cost_model.add_request_info(
-                    request, num_computed_tokens, num_new_tokens,
-                    num_new_local_computed_tokens, new_computed_blocks,
-                    num_external_computed_tokens)
-                if num_external_computed_tokens > 0:
-                    req_status.append(-1)
-                else:
-                    req_status.append(1)
-        
-            assert len(req_status) == len(self.waiting)
-            
-            if _knapsack_strategy == "greedy":
-                self.cost_model.run_scheduling_greedy()
-            elif _knapsack_strategy == "chunked":
-                self.cost_model.run_scheduling_chunked()
-            else:
-                self.cost_model.run_scheduling()
-            
-            _tmp_new_req_num = 0
-            _tmp_new_tok_num = 0
-            for req_info in self.cost_model.request_info:
-                if req_info.selected_tokens > 0:
-                    _tmp_new_req_num += 1
-                    _tmp_new_tok_num += req_info.selected_tokens
-
-            for waiting_req_id in range(len(req_status)):
-                request = self.waiting.pop_request()
-
-                if req_status[waiting_req_id] == 0:
-                    self.waiting.add_request(request)
-                    continue
-                
-                req_info = self.cost_model.get_next_info()
-                assert req_info.request.request_id == request.request_id
-                if req_info.selected_tokens <= 0:
-                    self.waiting.add_request(request)
-                    continue
-                
-                if len(self.running) >= self.max_num_running_reqs:
-                    self.waiting.add_request(request)
-                    continue
-
-                num_computed_tokens = req_info.num_computed_tokens
-                num_new_local_computed_tokens = req_info.num_new_local_computed_tokens
-                new_computed_blocks = req_info.new_computed_blocks
-                num_external_computed_tokens = req_info.num_external_computed_tokens
-                num_new_tokens = req_info.selected_tokens - req_info.recomp_token_num
-                assert num_new_tokens > 0
-
-                encoder_inputs_to_schedule = None
-                new_encoder_compute_budget = encoder_compute_budget
-                
-                effective_lookahead_tokens = (0 if num_computed_tokens == 0 
-                                            else self.num_lookahead_tokens)
-                
-                if self.is_encoder_decoder and request.has_encoder_inputs:
-                    assert ("whisper"
-                            in self.vllm_config.model_config.model.lower()), (
-                                "Whisper is the only supported "
-                                "encoder-decoder model.")
-                    num_encoder_tokens = MULTIMODAL_REGISTRY.\
-                        get_encdec_max_encoder_len(
-                        self.vllm_config.model_config)
-                else:
-                    num_encoder_tokens = 0
-                
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens + num_external_computed_tokens,
-                    num_new_local_computed_tokens,
-                    new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    delay_cache_blocks=False,
-                    num_encoder_tokens=num_encoder_tokens,
-                )
-                
-                if new_blocks is None:
-                    self.waiting.add_request(request)
-                    continue
-                
-                if self.connector is not None:
-                    self.connector.update_state_after_alloc(
-                        request,
-                        new_computed_blocks + new_blocks,
-                        num_external_computed_tokens,
-                    )
-                
-                self.running.append(request)
-                if self.log_stats:
-                    request.record_event(EngineCoreEventType.SCHEDULED,
-                                        scheduled_timestamp)
-                # LMC: Timing information
-                if request.first_scheduled_ts is None:
-                    request.first_scheduled_ts = _cur_time
-                    request.first_scheduled_iter = self.iteration_count
-                if request.status == RequestStatus.WAITING:
-                    scheduled_new_reqs.append(request)
-                elif request.status == RequestStatus.PREEMPTED:
-                    scheduled_resumed_reqs.append(request)
-                else:
-                    raise RuntimeError(f"Invalid request status: {request.status}")
-
-                if self.lora_config and request.lora_request:
-                    scheduled_loras.add(request.lora_request.lora_int_id)
-                req_to_new_blocks[request.request_id] = (
-                    self.kv_cache_manager.get_blocks(request.request_id))
-                num_scheduled_tokens[request.request_id] = num_new_tokens
-                request.status = RequestStatus.RUNNING
-                request.num_computed_tokens = num_computed_tokens
-                # Count the number of prefix cached tokens.
-                if request.num_cached_tokens < 0:
-                    request.num_cached_tokens = num_computed_tokens
-                
-                if num_external_computed_tokens > 0:
-                    _tmp_num_recomp_tokens += num_external_computed_tokens
-
-                # Count prefill/decode requests
-                if num_new_tokens == 1:
-                    _tmp_num_decode_reqs += 1
-                else:
-                    _tmp_num_prefill_reqs += 1
-
-                # Encoder-related.
-                if encoder_inputs_to_schedule:
-                    scheduled_encoder_inputs[request.request_id] = (
-                        encoder_inputs_to_schedule)
-                    # Allocate the encoder cache.
-                    for i in encoder_inputs_to_schedule:
-                        self.encoder_cache_manager.allocate(request, i)
-                    encoder_compute_budget = new_encoder_compute_budget
-    
-        # Check if the scheduling constraints are satisfied.
-        total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
-        assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens, f"Scheduled {total_num_scheduled_tokens} tokens exceeds max {self.max_num_scheduled_tokens}"
-        assert len(self.running) <= self.max_num_running_reqs, f"Running {len(self.running)} requests exceeds max {self.max_num_running_reqs}"
-        # Since some requests in the RUNNING queue may not be scheduled in
-        # this step, the total number of scheduled requests can be smaller than
-        # len(self.running).
-        assert (len(scheduled_new_reqs) + len(scheduled_resumed_reqs) +
-                len(scheduled_running_reqs) <= len(self.running))
-
-        # Get the longest common prefix among all requests in the running queue.
-        # This can be potentially used for cascade attention.
-        num_common_prefix_blocks = [0] * len(
-            self.kv_cache_config.kv_cache_groups)
-        if self.running:
-            any_request = self.running[0]
-            num_common_prefix_blocks = (
-                self.kv_cache_manager.get_num_common_prefix_blocks(
-                    any_request, len(self.running)))
-
-        # Construct the scheduler output.
-        new_reqs_data = [
-            NewRequestData.from_request(
-                req, req_to_new_blocks[req.request_id].get_block_ids())
-            for req in scheduled_new_reqs
-        ]
-        cached_reqs_data = self._make_cached_request_data(
-            scheduled_running_reqs,
-            scheduled_resumed_reqs,
-            num_scheduled_tokens,
-            scheduled_spec_decode_tokens,
-            req_to_new_blocks,
-        )
-        structured_output_request_ids, grammar_bitmask = (
-            self.get_grammar_bitmask(self.running,
-                                    scheduled_spec_decode_tokens))
-        scheduler_output = SchedulerOutput(
-            scheduled_new_reqs=new_reqs_data,
-            scheduled_cached_reqs=cached_reqs_data,
-            num_scheduled_tokens=num_scheduled_tokens,
-            total_num_scheduled_tokens=total_num_scheduled_tokens,
-            scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
-            scheduled_encoder_inputs=scheduled_encoder_inputs,
-            num_common_prefix_blocks=num_common_prefix_blocks,
-            # finished_req_ids is an existing state in the scheduler,
-            # instead of being newly scheduled in this step.
-            # It contains the request IDs that are finished in between
-            # the previous and the current steps.
-            finished_req_ids=self.finished_req_ids,
-            free_encoder_mm_hashes=self.encoder_cache_manager.
-            get_freed_mm_hashes(),
-            structured_output_request_ids=structured_output_request_ids,
-            grammar_bitmask=grammar_bitmask,
-        )
-        
-        # NOTE(Kuntai): this function is designed for multiple purposes:
-        # 1. Plan the KV cache store
-        # 2. Wrap up all the KV cache load / save ops into an opaque object
-        # 3. Clear the internal states of the connector
-        if self.connector is not None:
-            meta = self.connector.build_connector_meta(scheduler_output)
-            scheduler_output.kv_connector_metadata = meta
-
-        # collect KV cache events from KV cache manager
-        events = self.kv_cache_manager.take_events()
-
-        # collect KV cache events from connector
-        if self.connector is not None:
-            connector_events = self.connector.take_events()
-            if connector_events:
-                if events is None:
-                    events = list(connector_events)
-                else:
-                    events.extend(connector_events)
-
-        # publish collected KV cache events
-        if events:
-            batch = KVEventBatch(ts=time.time(), events=events)
-            self.kv_event_publisher.publish(batch)
-
-        self._update_after_schedule(scheduler_output)
-        
-        # Collect and print scheduling statistics
-        self._print_scheduler_stats(
-            scheduled_new_reqs, 
-            scheduled_resumed_reqs, 
-            scheduled_running_reqs,
-            num_scheduled_tokens,
-            total_num_scheduled_tokens,
-            _tmp_num_decode_reqs,
-            _tmp_num_prefill_reqs,
-            _tmp_num_recomp_tokens
-        )
-        self.cost_model.set_running_token_num(_tmp_num_recomp_tokens, total_num_scheduled_tokens)
-        return scheduler_output 
-
-    def _mmkp_schedule(self) -> SchedulerOutput:
-        # For logging.
-        scheduled_timestamp = time.monotonic()
-        _cur_time = time.perf_counter()
-
-        _tmp_num_decode_reqs = 0
-        _tmp_num_prefill_reqs = 0
-        _tmp_num_recomp_tokens = 0
-        
-        scheduled_new_reqs: list[Request] = []
-        scheduled_resumed_reqs: list[Request] = []
-        scheduled_running_reqs: list[Request] = []
-        preempted_reqs: list[Request] = []
-
-        req_to_new_blocks: dict[str, KVCacheBlocks] = {}
-        num_scheduled_tokens: dict[str, int] = {}
-        token_budget = self.max_num_scheduled_tokens
-        # Encoder-related.
-        scheduled_encoder_inputs: dict[str, list[int]] = {}
-        encoder_compute_budget = self.max_num_encoder_input_tokens
-        # Spec decode-related.
-        scheduled_spec_decode_tokens: dict[str, list[int]] = {}
-        
-        # First, schedule the RUNNING requests.
-        req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
-            request = self.running[req_index]
-
-            num_new_tokens = (request.num_tokens_with_spec +
-                            request.num_output_placeholders -
-                            request.num_computed_tokens)
-            if (0 < self.scheduler_config.long_prefill_token_threshold <
-                    num_new_tokens):
-                num_new_tokens = (
-                    self.scheduler_config.long_prefill_token_threshold)
-            num_new_tokens = min(num_new_tokens, token_budget)
-
-            # Make sure the input position does not exceed the max model len.
-            # This is necessary when using spec decoding.
-            num_new_tokens = min(
-                num_new_tokens,
-                self.max_model_len - 1 - request.num_computed_tokens)
-
-            # Schedule encoder inputs.
-            encoder_inputs_to_schedule = None
-            new_encoder_compute_budget = encoder_compute_budget
-            if request.has_encoder_inputs:
-                (encoder_inputs_to_schedule, num_new_tokens,
-                new_encoder_compute_budget
-                ) = self._try_schedule_encoder_inputs(
-                    request, request.num_computed_tokens, num_new_tokens,
-                    encoder_compute_budget)
-
-            if num_new_tokens == 0:
-                # The request cannot be scheduled because one of the following
-                # reasons:
-                # 1. No new tokens to schedule. This may happen when
-                #    (1) PP>1 and we have already scheduled all prompt tokens
-                #    but they are not finished yet.
-                #    (2) Async scheduling and the request has reached to either
-                #    its max_total_tokens or max_model_len.
-                # 2. The encoder budget is exhausted.
-                # 3. The encoder cache is exhausted.
-                # NOTE(woosuk): Here, by doing `continue` instead of `break`,
-                # we do not strictly follow the FCFS scheduling policy and
-                # allow the lower-priority requests to be scheduled.
-                req_index += 1
-                continue
-
-            while True:
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens,
-                    num_lookahead_tokens=self.num_lookahead_tokens)
-                if new_blocks is None:
-                    # The request cannot be scheduled.
-                    # Preempt the lowest-priority request.
-                    if self.policy == SchedulingPolicy.PRIORITY:
-                        preempted_req = max(
-                            self.running,
-                            key=lambda r: (r.priority, r.arrival_time),
-                        )
-                        self.running.remove(preempted_req)
-                        if preempted_req in scheduled_running_reqs:
-                            scheduled_running_reqs.remove(preempted_req)
-                    else:
-                        preempted_req = self.running.pop()
-
-                    self.kv_cache_manager.free(preempted_req)
-                    self.encoder_cache_manager.free(preempted_req)
-                    preempted_req.status = RequestStatus.PREEMPTED
-                    preempted_req.num_computed_tokens = 0
-                    if self.log_stats:
-                        preempted_req.record_event(
-                            EngineCoreEventType.PREEMPTED, scheduled_timestamp)
-
-                    self.waiting.prepend_request(preempted_req)
-                    preempted_reqs.append(preempted_req)
-                    if preempted_req == request:
-                        # No more request to preempt.
-                        can_schedule = False
-                        break
-                else:
-                    # The request can be scheduled.
-                    can_schedule = True
-                    break
-            if not can_schedule:
-                break
-            assert new_blocks is not None
-
-            # Schedule the request.
-            scheduled_running_reqs.append(request)
-            req_to_new_blocks[request.request_id] = new_blocks
-            num_scheduled_tokens[request.request_id] = num_new_tokens
-            token_budget -= num_new_tokens
-            req_index += 1
-
-            if num_new_tokens == 1:
-                _tmp_num_decode_reqs += 1
-            else:
-                _tmp_num_prefill_reqs += 1
-
-            # Speculative decode related.
-            if request.spec_token_ids:
-                num_scheduled_spec_tokens = (num_new_tokens +
-                                            request.num_computed_tokens -
-                                            request.num_tokens)
-                if num_scheduled_spec_tokens > 0:
-                    # Trim spec_token_ids list to num_scheduled_spec_tokens.
-                    del request.spec_token_ids[num_scheduled_spec_tokens:]
-                    scheduled_spec_decode_tokens[request.request_id] = (
-                        request.spec_token_ids)
-
-            # Encoder-related.
-            if encoder_inputs_to_schedule:
-                scheduled_encoder_inputs[request.request_id] = (
-                    encoder_inputs_to_schedule)
-                # Allocate the encoder cache.
-                for i in encoder_inputs_to_schedule:
-                    self.encoder_cache_manager.allocate(request, i)
-                encoder_compute_budget = new_encoder_compute_budget
-
-        # Record the LoRAs in scheduled_running_reqs
-        scheduled_loras: set[int] = set()
-        if self.lora_config:
-            scheduled_loras = set(
-                req.lora_request.lora_int_id for req in scheduled_running_reqs
-                if req.lora_request and req.lora_request.lora_int_id > 0)
-            assert len(scheduled_loras) <= self.lora_config.max_loras
-
-        # Resource budgets
-        self.cost_model.reset(len(self.waiting) + len(self.running), self.max_num_scheduled_tokens - token_budget, self.kv_cache_manager.block_pool.get_num_free_blocks())
-        req_status = []
-        
-        if not preempted_reqs and (len(self.running) < self.max_num_running_reqs):
-            for request in self.waiting:
-                # KVTransfer: skip request if still waiting for remote kvs.
-                if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                    is_ready = self._update_waiting_for_remote_kv(request)
-                    if is_ready:
-                        request.status = RequestStatus.WAITING
-                    else:
-                        req_status.append(0)
-                        continue
-
-                # Skip request if the structured output request is still waiting
-                # for FSM compilation.
-                if request.status == RequestStatus.WAITING_FOR_FSM:
-                    structured_output_req = request.structured_output_request
-                    if structured_output_req and structured_output_req.grammar:
-                        request.status = RequestStatus.WAITING
-                    else:
-                        req_status.append(0)
-                        continue
-
-                # Check that adding the request still respects the max_loras
-                # constraint.
-                if (self.lora_config and request.lora_request and
-                    (len(scheduled_loras) == self.lora_config.max_loras and
-                    request.lora_request.lora_int_id not in scheduled_loras)):
-                    # Scheduling would exceed max_loras, skip.
-                    req_status.append(0)
-                    continue
-                
                 if request.mmkp_info != None:
                     self.cost_model.add_request_info(request)
                     req_status.append(-1)
@@ -4369,11 +1877,11 @@ class Scheduler(SchedulerInterface):
 
                 num_external_computed_tokens = 0
                 load_kv_async = False
-                
+
                 if request.num_computed_tokens == 0:
                     new_computed_blocks, num_new_local_computed_tokens = \
                         self.kv_cache_manager.get_computed_blocks(request)
-                    
+
                     if self.connector is not None:
                         num_external_computed_tokens, load_kv_async = (
                             self.connector.get_num_new_matched_tokens(
@@ -4382,17 +1890,17 @@ class Scheduler(SchedulerInterface):
                         if num_external_computed_tokens is None:
                             req_status.append(0)
                             continue
-                    
+
                     num_computed_tokens = num_new_local_computed_tokens + num_external_computed_tokens
                 else:
                     new_computed_blocks = self.kv_cache_manager.create_empty_block_list()
                     num_new_local_computed_tokens = 0
                     num_computed_tokens = request.num_computed_tokens
-                
+
                 if load_kv_async:
                     req_status.append(0)
                     continue
-                
+
                 num_new_tokens = request.num_tokens - num_computed_tokens
 
                 request.mmkp_info = self.cost_model.init_request_info(
@@ -4404,12 +1912,12 @@ class Scheduler(SchedulerInterface):
                     req_status.append(-1)
                 else:
                     req_status.append(1)
-        
+
             assert len(req_status) == len(self.waiting)
             assert len(self.cost_model.request_info) == len(self.waiting)
-            
+
             self.cost_model.run_scheduling(time.perf_counter() - _cur_time)
-            
+
             _tmp_new_req_num = 0
             _tmp_new_tok_num = 0
             for req_info in self.cost_model.request_info:
@@ -4423,13 +1931,13 @@ class Scheduler(SchedulerInterface):
                 if req_status[waiting_req_id] == 0:
                     self.waiting.add_request(request)
                     continue
-                
+
                 req_info = self.cost_model.get_next_info()
-                
+
                 if req_info.selected_tokens <= 0:
                     self.waiting.add_request(request)
                     continue
-                
+
                 if len(self.running) >= self.max_num_running_reqs:
                     self.waiting.add_request(request)
                     continue
@@ -4443,10 +1951,10 @@ class Scheduler(SchedulerInterface):
 
                 encoder_inputs_to_schedule = None
                 new_encoder_compute_budget = encoder_compute_budget
-                
-                effective_lookahead_tokens = (0 if num_computed_tokens == 0 
+
+                effective_lookahead_tokens = (0 if num_computed_tokens == 0
                                             else self.num_lookahead_tokens)
-                
+
                 if self.is_encoder_decoder and request.has_encoder_inputs:
                     assert ("whisper"
                             in self.vllm_config.model_config.model.lower()), (
@@ -4457,7 +1965,7 @@ class Scheduler(SchedulerInterface):
                         self.vllm_config.model_config)
                 else:
                     num_encoder_tokens = 0
-                
+
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_new_tokens + num_external_computed_tokens,
@@ -4467,22 +1975,22 @@ class Scheduler(SchedulerInterface):
                     delay_cache_blocks=False,
                     num_encoder_tokens=num_encoder_tokens,
                 )
-                
+
                 if new_blocks is None:
                     self.waiting.add_request(request)
                     continue
-                
+
                 if self.connector is not None:
                     self.connector.update_state_after_alloc(
                         request,
                         new_computed_blocks + new_blocks,
                         num_external_computed_tokens,
                     )
-                
+
                 self.running.append(request)
-                if self.schedule_strategy in ["cmmkp", "cppmmkp", "lp", "clp", "cpplp", "test_method"]:
-                    request.future_chunk = self.cost_model.update_req_running(request.mmkp_info)
-                
+                request.future_chunk = self.cost_model.update_req_running(
+                    request.mmkp_info)
+
                 if self.log_stats:
                     request.record_event(EngineCoreEventType.SCHEDULED,
                                         scheduled_timestamp)
@@ -4507,7 +2015,7 @@ class Scheduler(SchedulerInterface):
                 # Count the number of prefix cached tokens.
                 if request.num_cached_tokens < 0:
                     request.num_cached_tokens = num_computed_tokens
-                
+
                 if num_external_computed_tokens > 0:
                     _tmp_num_recomp_tokens += num_external_computed_tokens
 
@@ -4525,7 +2033,7 @@ class Scheduler(SchedulerInterface):
                     for i in encoder_inputs_to_schedule:
                         self.encoder_cache_manager.allocate(request, i)
                     encoder_compute_budget = new_encoder_compute_budget
-    
+
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens, f"Scheduled {total_num_scheduled_tokens} tokens exceeds max {self.max_num_scheduled_tokens}"
@@ -4580,7 +2088,7 @@ class Scheduler(SchedulerInterface):
             structured_output_request_ids=structured_output_request_ids,
             grammar_bitmask=grammar_bitmask,
         )
-        
+
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
         # 2. Wrap up all the KV cache load / save ops into an opaque object
@@ -4607,11 +2115,11 @@ class Scheduler(SchedulerInterface):
             self.kv_event_publisher.publish(batch)
 
         self._update_after_schedule(scheduler_output)
-        
+
         # Collect and print scheduling statistics
         self._print_scheduler_stats(
-            scheduled_new_reqs, 
-            scheduled_resumed_reqs, 
+            scheduled_new_reqs,
+            scheduled_resumed_reqs,
             scheduled_running_reqs,
             num_scheduled_tokens,
             total_num_scheduled_tokens,
@@ -4620,7 +2128,7 @@ class Scheduler(SchedulerInterface):
             _tmp_num_recomp_tokens
         )
         self.cost_model.set_running_token_num(_tmp_num_recomp_tokens, total_num_scheduled_tokens)
-        return scheduler_output 
+        return scheduler_output
 
     def schedule(self) -> SchedulerOutput:
         # NOTE(woosuk) on the scheduling algorithm:
@@ -4641,28 +2149,12 @@ class Scheduler(SchedulerInterface):
         scheduling_start_time = time.perf_counter()
         if self.schedule_strategy == "default":
             output = self._default_schedule()
-        elif self.schedule_strategy == "limit":
-            output = self._req_limit_schedule()
-        elif self.schedule_strategy == "budget":
-            output = self._budget_schedule()
-        elif self.schedule_strategy == "recomp_first":
-            output = self._recomp_first_schedule()
-        elif self.schedule_strategy == "lagrange":
-            output = self._lagrange_schedule()
-        elif self.schedule_strategy == "knapsack":
-            output = self._knapsack_schedule()
         elif self.schedule_strategy == "spf":
             output = self._spf_greedy_schedule()
-        elif self.schedule_strategy == "apt":
-            output = self._apt_greedy_schedule()
-        elif self.schedule_strategy == "online-fcfs":
-            output = self._online_fcfs_schedule()
-        elif self.schedule_strategy == "online-spf":
-            output = self._online_spf_schedule()
-        elif self.schedule_strategy == "qfcfs":
-            output = self._qfcfs_schedule()
-        elif self.schedule_strategy in ["mmkp", "ammkp", "bmmkp", "cmmkp", "cppmmkp", "lp", "clp", "cpplp", "test_method"]:
-            output = self._mmkp_schedule()
+        elif self.schedule_strategy == "rfcfs":
+            output = self._rfcfs_schedule()
+        elif self.schedule_strategy == "clp":
+            output = self._clp_schedule()
         else:
             raise ValueError(f"Unknown scheduling mode: {self.schedule_strategy}")
         scheduling_time_ms = (time.perf_counter() - scheduling_start_time) * 1000.0
@@ -4672,7 +2164,7 @@ class Scheduler(SchedulerInterface):
             flush=True,
         )
         return output
-    
+
     def _print_scheduler_stats(
         self,
         scheduled_new_reqs: list,
@@ -4694,31 +2186,31 @@ class Scheduler(SchedulerInterface):
         num_waiting_tokens = sum(
             max(0, req.num_tokens_with_spec + req.num_output_placeholders
                 - req.num_computed_tokens) for req in self.waiting)
-        
+
         # Calculate prefill and decode tokens this iteration
         num_prefill_tokens = 0
         num_decode_tokens = 0
-        
+
         for req in scheduled_new_reqs + scheduled_resumed_reqs:
             req_tokens = num_scheduled_tokens.get(req.request_id, 0)
             num_prefill_tokens += req_tokens
-        
+
         for req in scheduled_running_reqs:
             req_tokens = num_scheduled_tokens.get(req.request_id, 0)
             num_decode_tokens += req_tokens
-        
+
         current_time = time.perf_counter()
         if self.last_schedule_time is not None:
             iter_latency_ms = (current_time - self.last_schedule_time) * 1000.0
         else:
             iter_latency_ms = -1
         self.last_schedule_time = current_time
-        
+
         kv_cache_used_ratio = self.kv_cache_manager.block_pool.get_usage()
         _toffset = (current_time - self._scheduler_t0) * 1000
 
         print(f"[Scheduler CSV] {self.iteration_count},{_toffset:.4f},{num_running_reqs},{num_waiting_reqs},{num_running_tokens},{num_waiting_tokens},{num_decode_reqs},{num_prefill_reqs},{num_decode_tokens},{num_prefill_tokens},{num_recomp_tokens},{num_decode_tokens+num_prefill_tokens},{total_num_scheduled_tokens},{kv_cache_used_ratio:.4%},{iter_latency_ms:.4f}", flush=True)
-        
+
     def _update_after_schedule(
         self,
         scheduler_output: SchedulerOutput,
@@ -5129,13 +2621,6 @@ class Scheduler(SchedulerInterface):
         # if (self.cost_model_warmup_threshold < 0 or self.num_finished_requests > self.cost_model_warmup_threshold):
         self.cost_model.update_after_execution(_recomputing_time_s, _compute_time_s)
 
-        if self.schedule_strategy == "bmmkp" and scheduler_output.total_num_scheduled_tokens > len(scheduler_output.num_scheduled_tokens):
-            if _recomputing_time_s is None:
-                _recomputing_time_s = 0.0
-            if _compute_time_s is None:
-                _compute_time_s = 0.0
-            self.cost_model.update_iter_observation(_recomputing_time_s + _compute_time_s)
-
         return engine_core_outputs
 
     # def _update_request_with_output(
@@ -5173,9 +2658,10 @@ class Scheduler(SchedulerInterface):
             if request.first_token_ts is None and request.num_output_tokens == 1:
                 request.first_token_ts = time.perf_counter()
 
-                if self.schedule_strategy in ["cmmkp", "cppmmkp", "lp", "clp", "cpplp", "test_method"]:
-                    if request.first_token_ts < request.mmkp_info.ddl_ts:
-                        self.cost_model.update_req_first_token(request.future_chunk)
+                if (self.schedule_strategy == "clp" and
+                        request.mmkp_info is not None and
+                        request.first_token_ts < request.mmkp_info.ddl_ts):
+                    self.cost_model.update_req_first_token(request.future_chunk)
 
                 request.first_token_iter = self.iteration_count  # Track iteration of first token
                 # Print timing information for this request
@@ -5191,7 +2677,7 @@ class Scheduler(SchedulerInterface):
                 except Exception:
                     req_kv_block_num = -1
                 req_kv_block_tokens = req_kv_block_num * self.block_size if req_kv_block_num >= 0 else -1
-                
+
                 # req_id, enqueue_to_schedule_ms, schedule_to_first_token_ms, ttft_ms, first_scheduled_iter, first_token_iter, enqueue_time, first_scheduled_time, first_token_time, kv_block_num, kv_block_tokens
                 print(f"[RequestStat CSV] {request.request_id} : {t1*1000:.3f},{t2*1000:.3f},{(t1 + t2)*1000:.3f},{request.first_scheduled_iter},{request.first_token_iter},{request.enqueue_ts-self._scheduler_t0},{request.first_scheduled_ts-self._scheduler_t0},{request.first_token_ts-self._scheduler_t0},{req_kv_block_num},{req_kv_block_tokens}", flush=True)
 
